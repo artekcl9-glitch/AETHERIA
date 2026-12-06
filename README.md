@@ -208,3 +208,8 @@ actual antes de abrirlo.
 AETHERIA se distribuye bajo la [Apache License 2.0](LICENSE).
 
 Copyright 2026 artekcl9-glitch.
+
+## Traspaso técnico
+
+El estado del proyecto, lo que falta y el orden recomendado para continuar
+están en [`HANDOVER.md`](HANDOVER.md).

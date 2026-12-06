@@ -12,11 +12,17 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
-- **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad, vuelo e inversión del ratón.
+- **Pantalla de inventario** (`E` o `I`): los 10 espacios en grande, con nombre, cantidad y selección con un clic. También admite `1`…`9` y `0`.
+- **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
+- **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y filtraciones que caen cuando excavas un hueco junto al mar o bajo el agua.
 - Interfaz en español, con hotbar, brújula de estado, mensajes y modo depuración (`F3`).
 
 ![Menú de control del mundo](docs/menu-mundo.png)
+
+![Inventario de 10 espacios](docs/inventario.png)
+
+![Filtración y salpicaduras](docs/agua.png)
 
 ## Requisitos
 
@@ -71,6 +77,7 @@ cargo build --release
 | Excavar | Clic izquierdo |
 | Colocar materia | Clic derecho |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
+| Abrir/cerrar inventario | `E` o `I` |
 | Cambiar de espacio | Rueda del ratón |
 | Menú del mundo | `Tab` o `Esc` |
 | Depuración (coordenadas, chunks, objetivo) | `F3` |
@@ -102,7 +109,8 @@ voxel-realms/
 - **Campo de densidad escalar** con valores positivos dentro de la materia y negativos en el aire. La superficie se extrae con marching tetrahedra (6 tetraedros por celda), lo que elimina las caras cuadradas y produce mallas cerradas entre chunks.
 - Las **normales se calculan por gradiente** del campo y se interpolan, de modo que la iluminación es suave. También se estima oclusión ambiental por vértice.
 - El renderizado usa tres `Material` de macroquad con shaders propios; los uniformes de sol, cielo, niebla, agua y exposición se actualizan cada fotograma.
-- El agua es una malla de gran extensión desplazada en el vertex shader y coloreada en el fragment shader.
+- El agua es una malla de gran extensión desplazada en el vertex shader y coloreada en el fragment shader. Las olas, la espuma y el brillo del sol también se calculan ahí.
+- Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar un hueco junto al mar se busca la primera superficie sólida bajo el agua y se emite una cortina de gotas que cae hasta el fondo, con salpicaduras en el impacto.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
 
@@ -110,5 +118,6 @@ voxel-realms/
 
 - Compilación en modo `release` sin warnings.
 - Shaders validados con `glslangValidator`.
-- Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo día, atardecer, noche y menú.
+- Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo día, atardecer, noche, menú, inventario y efectos de agua.
 - Inventario comprobado: 10 espacios, con `0` mapeado al décimo.
+- Sensibilidad por defecto subida a `0.0060` rad/píxel (2,5× la anterior) y límite del deslizador ampliado hasta `0.0140` para touchpads.

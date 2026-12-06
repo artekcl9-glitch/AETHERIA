@@ -55,9 +55,12 @@ void main() {
     float spec = pow(max(dot(N, H), 0.0), 420.0) * 1.7;
     color += u_sun_color * spec;
 
-    // A hint of foam/sparkle on wave crests.
-    float crest = smoothstep(0.10, 0.16, h0);
-    color += vec3(0.28, 0.36, 0.38) * crest * 0.12;
+    // Foam and sparkle on wave crests.
+    float crest = smoothstep(0.16, 0.30, h0);
+    float shimmer = 0.72 + 0.28 * sin(v_world.x * 2.7 + v_world.z * 2.1 + u_time * 2.2);
+    color += vec3(0.34, 0.46, 0.48) * crest * shimmer * 0.20;
+    float sparkle = pow(max(dot(N, H), 0.0), 180.0) * 0.35 * crest;
+    color += u_sun_color * sparkle;
 
     float alpha = mix(0.62, 0.96, fres);
     if (u_underwater > 0.5) {

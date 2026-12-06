@@ -16,9 +16,10 @@ varying vec2 v_uv;
 varying float v_dist;
 
 float wave(vec2 p, float t) {
-    return sin(p.x * 0.31 + t * 0.85) * 0.065
-        + sin(p.y * 0.47 - t * 0.63) * 0.045
-        + sin((p.x + p.y) * 0.17 + t * 0.41) * 0.075;
+    return sin(p.x * 0.29 + t * 0.90) * 0.115
+        + sin(p.y * 0.43 - t * 0.70) * 0.080
+        + sin((p.x + p.y) * 0.15 + t * 0.45) * 0.130
+        + sin((p.x - p.y) * 0.70 - t * 1.40) * 0.028;
 }
 
 void main() {

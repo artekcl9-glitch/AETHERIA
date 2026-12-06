@@ -20,7 +20,9 @@ use macroquad::prelude::*;
 
 use inventory::{Inventory, Substance};
 use player::Player;
-use world::{World, WorldParams, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SIZE};
+use world::{
+    World, WorldParams, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SIZE, WORLD_X, WORLD_Z,
+};
 
 fn window_conf() -> Conf {
     Conf {
@@ -74,7 +76,8 @@ impl Default for Settings {
             exposure: 0.95,
             gravity: 21.0,
             brush: 1.6,
-            sensitivity: 0.0024,
+            // Touchpads produce much smaller deltas than a gaming mouse.
+            sensitivity: 0.0060,
             invert_mouse: false,
             show_debug: false,
         }
@@ -110,6 +113,7 @@ struct Materials {
     terrain: Material,
     water: Material,
     sky: Material,
+    splash: Material,
 }
 
 fn load_materials() -> Materials {
@@ -214,10 +218,34 @@ fn load_materials() -> Materials {
     )
     .expect("sky shader failed to compile");
 
+    let splash = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/splash.vert"),
+            fragment: include_str!("../shaders/splash.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                ..Default::default()
+            },
+            uniforms: vec![],
+            textures: vec![],
+        },
+    )
+    .expect("splash shader failed to compile");
+
     Materials {
         terrain,
         water,
         sky,
+        splash,
     }
 }
 
@@ -518,6 +546,32 @@ fn sky_info(settings: &Settings, world: &World, eye: Vec3) -> SkyInfo {
 }
 
 // ---------------------------------------------------------------------------
+// Water effects (splashes and leaks)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Particle {
+    pos: Vec3,
+    vel: Vec3,
+    life: f32,
+    max_life: f32,
+    size: f32,
+    color: Color,
+    /// Height where the droplet produces a splash and dies.
+    floor: f32,
+    splash: bool,
+}
+
+struct Waterfall {
+    x: f32,
+    z: f32,
+    top: f32,
+    bottom: f32,
+    life: f32,
+    acc: f32,
+}
+
+// ---------------------------------------------------------------------------
 // Game
 // ---------------------------------------------------------------------------
 
@@ -530,6 +584,7 @@ struct Game {
     texture: Texture2D,
     ui: ui::UiState,
     menu_open: bool,
+    inventory_open: bool,
     ignore_look: bool,
     hit: Option<world::RayHit>,
     action_cooldown: f32,
@@ -539,10 +594,14 @@ struct Game {
     toast: String,
     toast_timer: f32,
     spawn: Vec3,
+    particles: Vec<Particle>,
+    waterfalls: Vec<Waterfall>,
+    splash_timer: f32,
 
     screenshot: Option<String>,
     screenshot_frame: u64,
     force_menu_frame: Option<u64>,
+    force_inventory_frame: Option<u64>,
 }
 
 impl Game {
@@ -570,6 +629,11 @@ impl Game {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(40);
         let force_menu_frame = if std::env::var("AETHERIA_MENU").is_ok() {
+            Some(14)
+        } else {
+            None
+        };
+        let force_inventory_frame = if std::env::var("AETHERIA_INV").is_ok() {
             Some(14)
         } else {
             None
@@ -613,6 +677,7 @@ impl Game {
             texture: texture.clone(),
             ui: ui::UiState::new(),
             menu_open: false,
+            inventory_open: false,
             ignore_look: true,
             hit: None,
             action_cooldown: 0.0,
@@ -622,9 +687,13 @@ impl Game {
             toast: String::new(),
             toast_timer: 0.0,
             spawn: safe,
+            particles: Vec::new(),
+            waterfalls: Vec::new(),
+            splash_timer: 0.0,
             screenshot,
             screenshot_frame,
             force_menu_frame,
+            force_inventory_frame,
         }
     }
 
@@ -635,13 +704,232 @@ impl Game {
         self.menu_open = open;
         self.ignore_look = true;
         self.hit = None;
-        show_mouse(open);
-        set_cursor_grab(!open);
+        let free_mouse = open || self.inventory_open;
+        show_mouse(free_mouse);
+        set_cursor_grab(!free_mouse);
+    }
+
+    fn set_inventory(&mut self, open: bool) {
+        if self.inventory_open == open {
+            return;
+        }
+        self.inventory_open = open;
+        self.ignore_look = true;
+        self.hit = None;
+        let free_mouse = open || self.menu_open;
+        show_mouse(free_mouse);
+        set_cursor_grab(!free_mouse);
+        self.ui.hover = false;
     }
 
     fn notify(&mut self, text: impl Into<String>) {
         self.toast = text.into();
         self.toast_timer = 2.4;
+    }
+
+    // ---------------------------------------------------------------------
+    // Water effects
+    // ---------------------------------------------------------------------
+
+    /// True when there is open water at sea level in a small neighbourhood.
+    fn column_has_water(&self, x: f32, z: f32, sea: f32) -> bool {
+        for dx in [-2.5f32, -1.25, 0.0, 1.25, 2.5] {
+            for dz in [-2.5f32, -1.25, 0.0, 1.25, 2.5] {
+                if self
+                    .world
+                    .is_submerged(vec3(x + dx, sea - 0.55, z + dz), sea)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// First solid height below the sea surface, used as the waterfall target.
+    fn water_bottom(&self, x: f32, z: f32, top: f32) -> f32 {
+        let mut y = top - 0.15;
+        let mut guard = 0;
+        while y > 2.0 && guard < 200 {
+            if self.world.density_at(vec3(x, y, z)) > 0.0 {
+                return y + 0.42;
+            }
+            y -= 0.35;
+            guard += 1;
+        }
+        2.0
+    }
+
+    fn add_waterfall(&mut self, x: f32, z: f32, top: f32) {
+        if self
+            .waterfalls
+            .iter()
+            .any(|w| (w.x - x).abs() < 1.6 && (w.z - z).abs() < 1.6)
+        {
+            return;
+        }
+        let bottom = self.water_bottom(x, z, top);
+        if top - bottom < 0.4 {
+            return;
+        }
+        // A small curtain of three leaking points instead of a single thread.
+        for (k, (ox, oz)) in [(0.0f32, 0.0f32), (0.55, 0.28), (-0.50, 0.34)]
+            .iter()
+            .enumerate()
+        {
+            let bx = x + ox;
+            let bz = z + oz;
+            self.waterfalls.push(Waterfall {
+                x: bx,
+                z: bz,
+                top,
+                bottom: self.water_bottom(bx, bz, top).max(bottom - 0.5),
+                life: 10.0,
+                acc: k as f32 * 0.35,
+            });
+        }
+        self.notify("El agua se abre paso por el hueco");
+    }
+
+    fn spawn_splash(&mut self, at: Vec3, count: usize, power: f32, splash: bool) {
+        if self.particles.len() > 1300 {
+            return;
+        }
+        for _ in 0..count {
+            let a = macroquad::rand::gen_range(0.0f32, std::f32::consts::TAU);
+            let r = macroquad::rand::gen_range(0.15f32, 1.0);
+            let up = macroquad::rand::gen_range(0.2f32, 1.0);
+            let pos = at + vec3(a.cos() * r * 0.4, 0.05, a.sin() * r * 0.4);
+            let vel = vec3(
+                a.cos() * r * power,
+                up * power,
+                a.sin() * r * power,
+            );
+            let life = macroquad::rand::gen_range(0.45f32, 1.15);
+            self.particles.push(Particle {
+                pos,
+                vel,
+                life,
+                max_life: life,
+                size: macroquad::rand::gen_range(0.045f32, 0.110),
+                color: Color::new(0.60, 0.84, 0.94, 0.85),
+                floor: at.y - 0.15,
+                splash,
+            });
+        }
+    }
+
+    fn update_water_fx(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.05);
+
+        // Emit droplets from every active leak.
+        let mut waterfalls = std::mem::take(&mut self.waterfalls);
+        for wf in &mut waterfalls {
+            wf.life -= dt;
+            wf.acc += dt * 60.0;
+            while wf.acc >= 1.0 {
+                wf.acc -= 1.0;
+                if self.particles.len() > 1400 {
+                    break;
+                }
+                let x = wf.x + macroquad::rand::gen_range(-0.28f32, 0.28);
+                let z = wf.z + macroquad::rand::gen_range(-0.28f32, 0.28);
+                let speed = macroquad::rand::gen_range(5.0f32, 9.5);
+                let life = (wf.top - wf.bottom).max(0.5) / speed + 0.6;
+                self.particles.push(Particle {
+                    pos: vec3(x, wf.top - 0.05, z),
+                    vel: vec3(
+                        macroquad::rand::gen_range(-0.35f32, 0.35),
+                        -speed,
+                        macroquad::rand::gen_range(-0.35f32, 0.35),
+                    ),
+                    life,
+                    max_life: life,
+                    size: macroquad::rand::gen_range(0.050f32, 0.100),
+                    color: Color::new(0.55, 0.82, 0.92, 0.90),
+                    floor: wf.bottom,
+                    splash: true,
+                });
+            }
+        }
+        waterfalls.retain(|w| w.life > 0.0);
+        self.waterfalls = waterfalls;
+
+        // Integrate.
+        let mut impacts: Vec<Vec3> = Vec::new();
+        for p in &mut self.particles {
+            p.life -= dt;
+            p.vel.y -= 16.0 * dt;
+            p.pos += p.vel * dt;
+            if p.splash && p.pos.y <= p.floor {
+                p.life = 0.0;
+                impacts.push(vec3(p.pos.x, p.floor, p.pos.z));
+            }
+            if p.pos.y < 1.0 || self.world.density_at(p.pos) > 0.0 {
+                p.life = 0.0;
+            }
+        }
+        self.particles.retain(|p| p.life > 0.0);
+
+        for at in impacts.into_iter().take(24) {
+            self.spawn_splash(at, 2, 1.6, false);
+        }
+    }
+
+    fn draw_water_fx(&self, materials: &Materials, right: Vec3, up: Vec3) {
+        if self.particles.is_empty() {
+            return;
+        }
+        let mut vertices: Vec<Vertex> = Vec::with_capacity(self.particles.len() * 4);
+        let mut indices: Vec<u16> = Vec::with_capacity(self.particles.len() * 6);
+        for p in &self.particles {
+            if vertices.len() + 4 > 60_000 {
+                break;
+            }
+            let t = (p.life / p.max_life).clamp(0.0, 1.0);
+            let fade = (t * 1.5).min(1.0);
+            let col = [
+                (p.color.r * 255.0) as u8,
+                (p.color.g * 255.0) as u8,
+                (p.color.b * 255.0) as u8,
+                (p.color.a * fade * 255.0) as u8,
+            ];
+            let s = p.size * (0.55 + 0.45 * t);
+            let rr = right * s;
+            let uu = up * s;
+            let base = vertices.len() as u16;
+            // Diamond-shaped billboard: reads as a droplet at small sizes.
+            let corners = [
+                p.pos + rr,
+                p.pos + uu,
+                p.pos - rr,
+                p.pos - uu,
+            ];
+            for c in corners {
+                vertices.push(Vertex {
+                    position: c,
+                    uv: vec2(0.0, 0.0),
+                    color: col,
+                    normal: vec4(0.0, 1.0, 0.0, 0.0),
+                });
+            }
+            indices.extend_from_slice(&[
+                base,
+                base + 1,
+                base + 2,
+                base,
+                base + 2,
+                base + 3,
+            ]);
+        }
+        let mesh = Mesh {
+            vertices,
+            indices,
+            texture: Some(self.texture.clone()),
+        };
+        gl_use_material(&materials.splash);
+        draw_mesh(&mesh);
+        gl_use_default_material();
     }
 
     fn frame(
@@ -667,29 +955,83 @@ impl Game {
                 self.set_menu(true);
             }
         }
+        if let Some(f) = self.force_inventory_frame {
+            if self.frame == f {
+                self.set_inventory(true);
+            }
+        }
+        // Validation helper: pour water into the sea in front of the camera.
+        if std::env::var("AETHERIA_FX").is_ok() && self.frame == 8 {
+            let sea = self.world.params.sea_level;
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let fwd = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let mut found = None;
+            let mut r = 3.0f32;
+            while r < 90.0 {
+                let x = p.x + fwd.x * r;
+                let z = p.z + fwd.z * r;
+                if x > 2.0
+                    && z > 2.0
+                    && x < WORLD_X as f32 - 2.0
+                    && z < WORLD_Z as f32 - 2.0
+                    && self.world.is_submerged(vec3(x, sea - 0.5, z), sea)
+                {
+                    found = Some((x, z));
+                    break;
+                }
+                r += 1.2;
+            }
+            if let Some((x, z)) = found {
+                self.waterfalls.push(Waterfall {
+                    x,
+                    z,
+                    top: sea + 6.0,
+                    bottom: sea,
+                    life: 60.0,
+                    acc: 0.0,
+                });
+                self.spawn_splash(vec3(x, sea + 0.05, z), 60, 3.6, false);
+                println!("fx: water at {:.1},{:.1} (r={:.1})", x, z, r);
+            }
+        }
 
-        if !self.menu_open {
+        if !self.menu_open && !self.inventory_open {
             settings.time_hours =
                 (settings.time_hours + settings.time_speed * dt).rem_euclid(24.0);
         }
 
+        if is_key_pressed(KeyCode::E) || is_key_pressed(KeyCode::I) {
+            if self.menu_open {
+                self.set_menu(false);
+            }
+            self.set_inventory(!self.inventory_open);
+        }
         if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::Escape) {
-            self.set_menu(!self.menu_open);
+            if self.inventory_open {
+                self.set_inventory(false);
+            } else {
+                self.set_menu(!self.menu_open);
+            }
         }
         if is_key_pressed(KeyCode::F3) {
             settings.show_debug = !settings.show_debug;
         }
 
-        if self.menu_open {
+        if self.menu_open || self.inventory_open {
             self.hit = None;
         } else {
             self.update_play(dt, settings, inventory, texture);
         }
 
         self.stream_meshes(settings);
+        self.update_water_fx(dt);
 
         self.draw_scene(settings, materials);
         self.draw_hud(settings, inventory);
+        if self.inventory_open {
+            self.draw_inventory(inventory);
+        }
 
         let mut regen = false;
         if self.menu_open {
@@ -777,6 +1119,8 @@ impl Game {
         let jump = is_key_down(KeyCode::Space);
         let descend = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::C);
         let sprint = is_key_down(KeyCode::LeftShift) && !self.player.flying;
+        let was_in_water = self.player.in_water;
+        let sea = self.world.params.sea_level;
 
         self.player.update(
             &self.world,
@@ -786,8 +1130,31 @@ impl Game {
             descend,
             sprint,
             settings.gravity,
-            self.world.params.sea_level,
+            sea,
         );
+
+        if !was_in_water && self.player.in_water {
+            self.spawn_splash(
+                vec3(self.player.pos.x, sea + 0.06, self.player.pos.z),
+                34,
+                3.2,
+                false,
+            );
+        }
+        if self.player.in_water && self.player.vel.length_squared() > 1.2 {
+            self.splash_timer -= dt;
+            if self.splash_timer <= 0.0 {
+                self.spawn_splash(
+                    vec3(self.player.pos.x, sea + 0.05, self.player.pos.z),
+                    4,
+                    1.5,
+                    false,
+                );
+                self.splash_timer = 0.20;
+            }
+        } else {
+            self.splash_timer = 0.0;
+        }
 
         if self.player.pos.y < 0.4 {
             self.reset_player();
@@ -802,10 +1169,17 @@ impl Game {
             if let Some(hit) = self.hit {
                 let radius = settings.brush;
                 let center = hit.point + dir * (radius * 0.12);
+                let near_water = self.column_has_water(center.x, center.z, sea);
                 let mined = self
                     .world
                     .dominant_substance(center, radius.min(2.4));
                 let (min, max) = self.world.edit_sphere(center, radius, false, mined);
+                if near_water && min.y < sea - 0.35 {
+                    self.add_waterfall(center.x, center.z, sea);
+                }
+                if near_water && (center.y < sea + 1.5 || min.y < sea) {
+                    self.spawn_splash(hit.point + hit.normal * 0.12, 14, 2.6, false);
+                }
                 self.mark_dirty(min, max);
                 if mined.is_solid() {
                     let amount = (radius * 1.15).round().clamp(1.0, 8.0) as u32;
@@ -824,7 +1198,12 @@ impl Game {
                     let radius = settings.brush;
                     let center =
                         hit.point + hit.normal * (radius * 0.70 + 0.22);
-                    let (min, max) = self.world.edit_sphere(center, radius, true, stack.substance);
+                    let near_water = self.column_has_water(center.x, center.z, sea);
+                    let (min, max) =
+                        self.world.edit_sphere(center, radius, true, stack.substance);
+                    if near_water && (center.y < sea + 1.5 || min.y < sea) {
+                        self.spawn_splash(hit.point + hit.normal * 0.2, 8, 1.8, false);
+                    }
                     self.mark_dirty(min, max);
                     inventory.consume_selected();
                     self.notify(format!("Colocando {}", stack.substance.name()));
@@ -1043,6 +1422,9 @@ impl Game {
             draw_mesh(&self.water_mesh);
         }
 
+        // ---- Splashes / falling water --------------------------------
+        self.draw_water_fx(materials, right, up);
+
         // ---- Selection ring ------------------------------------------
         gl_use_default_material();
         if let Some(hit) = self.hit {
@@ -1087,7 +1469,7 @@ impl Game {
         let sh = screen_height();
 
         // Crosshair.
-        if !self.menu_open {
+        if !self.menu_open && !self.inventory_open {
             let cx = sw * 0.5;
             let cy = sh * 0.5;
             let col = Color::new(0.96, 0.94, 0.86, 0.85);
@@ -1315,6 +1697,175 @@ impl Game {
         );
     }
 
+    fn draw_inventory(&mut self, inventory: &mut Inventory) {
+        let sw = screen_width();
+        let sh = screen_height();
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.008, 0.012, 0.018, 0.58));
+
+        let panel_w = 860.0f32.min(sw - 40.0);
+        let panel_h = 480.0f32.min(sh - 30.0);
+        let px = (sw - panel_w) * 0.5;
+        let py = (sh - panel_h) * 0.5;
+        ui::panel(Rect::new(px, py, panel_w, panel_h));
+
+        ui::text_at(
+            "INVENTARIO",
+            px + 40.0,
+            py + 52.0,
+            34.0,
+            Color::new(0.96, 0.90, 0.76, 1.0),
+        );
+        ui::text_at(
+            "10 espacios. Clic en un espacio para elegirlo.",
+            px + 41.0,
+            py + 78.0,
+            15.0,
+            ui::TEXT_DIM,
+        );
+        let selected = inventory.selected_stack();
+        ui::right_text(
+            &format!("Elegido: {}", selected.substance.name()),
+            px + panel_w - 40.0,
+            py + 50.0,
+            16.0,
+            ui::ACCENT,
+        );
+
+        let slot_w = 136.0f32;
+        let slot_h = 122.0f32;
+        let gap = 16.0f32;
+        let cols = 5usize;
+        let grid_w = cols as f32 * slot_w + (cols - 1) as f32 * gap;
+        let x0 = px + (panel_w - grid_w) * 0.5;
+        let y0 = py + 100.0;
+        let (mx, my) = mouse_position();
+        let keys = [
+            KeyCode::Key1,
+            KeyCode::Key2,
+            KeyCode::Key3,
+            KeyCode::Key4,
+            KeyCode::Key5,
+            KeyCode::Key6,
+            KeyCode::Key7,
+            KeyCode::Key8,
+            KeyCode::Key9,
+            KeyCode::Key0,
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            if is_key_pressed(*key) {
+                inventory.select(i);
+            }
+        }
+
+        for i in 0..inventory.slots.len() {
+            let stack = inventory.slots[i];
+            let cx = x0 + (i % cols) as f32 * (slot_w + gap);
+            let cy = y0 + (i / cols) as f32 * (slot_h + gap);
+            let rect = Rect::new(cx, cy, slot_w, slot_h);
+            let hover = rect.contains(vec2(mx, my));
+            let is_selected = i == inventory.selected;
+            if hover {
+                self.ui.hover = true;
+            }
+            if hover && is_mouse_button_pressed(MouseButton::Left) {
+                inventory.select(i);
+            }
+
+            let fill = if is_selected {
+                Color::new(0.17, 0.15, 0.10, 0.98)
+            } else if hover {
+                Color::new(0.12, 0.14, 0.16, 0.96)
+            } else {
+                Color::new(0.065, 0.078, 0.092, 0.94)
+            };
+            draw_rectangle(rect.x, rect.y, rect.w, rect.h, fill);
+            let edge = if is_selected {
+                Color::new(0.98, 0.80, 0.40, 1.0)
+            } else if hover {
+                Color::new(0.80, 0.72, 0.52, 0.95)
+            } else {
+                Color::new(0.36, 0.40, 0.40, 0.65)
+            };
+            draw_rectangle_lines(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                if is_selected { 2.4 } else { 1.2 },
+                edge,
+            );
+
+            let label = Inventory::slot_label(i);
+            draw_text(
+                label,
+                cx + 9.0,
+                cy + 20.0,
+                14.0,
+                if i == 9 {
+                    Color::new(0.98, 0.80, 0.40, 0.95)
+                } else {
+                    Color::new(0.56, 0.62, 0.62, 0.90)
+                },
+            );
+
+            let icon = vec2(cx + slot_w * 0.5, cy + slot_h * 0.40);
+            let base = stack.substance.ui_color();
+            let light = Color::new(
+                (base.r + 0.18).min(1.0),
+                (base.g + 0.18).min(1.0),
+                (base.b + 0.16).min(1.0),
+                1.0,
+            );
+            let dark = Color::new(base.r * 0.55, base.g * 0.55, base.b * 0.55, 1.0);
+            draw_circle(icon.x, icon.y, 23.0, dark);
+            draw_circle(icon.x - 4.0, icon.y - 4.0, 19.0, base);
+            draw_circle(icon.x - 8.0, icon.y - 8.0, 8.0, light);
+            if stack.substance == Substance::Crystal {
+                draw_circle(
+                    icon.x + 7.0,
+                    icon.y + 7.0,
+                    5.0,
+                    Color::new(0.75, 0.98, 1.0, 0.85),
+                );
+            }
+
+            let name = stack.substance.name();
+            let dims = measure_text(name, None, 15, 1.0);
+            draw_text(
+                name,
+                cx + (slot_w - dims.width) * 0.5,
+                cy + slot_h - 28.0,
+                15.0,
+                Color::new(0.88, 0.89, 0.84, 0.96),
+            );
+            ui::right_text(
+                &format!("x{}", stack.count),
+                cx + slot_w - 9.0,
+                cy + slot_h - 8.0,
+                14.0,
+                Color::new(0.72, 0.78, 0.74, 0.9),
+            );
+
+            if hover {
+                draw_rectangle(
+                    rect.x,
+                    rect.y + rect.h - 3.0,
+                    rect.w,
+                    3.0,
+                    Color::new(0.98, 0.80, 0.40, 0.75),
+                );
+            }
+        }
+
+        ui::text_at(
+            "E / I / ESC vuelve al juego   -   1..9 y 0 tambien eligen espacio",
+            px + 40.0,
+            py + panel_h - 18.0,
+            14.0,
+            Color::new(0.55, 0.62, 0.60, 0.92),
+        );
+    }
+
     fn draw_menu(&mut self, settings: &mut Settings) -> bool {
         let sw = screen_width();
         let sh = screen_height();
@@ -1534,8 +2085,8 @@ impl Game {
             col_w,
             "SENSIBILIDAD DEL RATON",
             &mut settings.sensitivity,
-            0.0008,
-            0.0055,
+            0.0015,
+            0.0140,
             4,
         );
 

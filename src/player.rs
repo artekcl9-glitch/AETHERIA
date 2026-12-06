@@ -45,9 +45,9 @@ impl Player {
     }
 
     pub fn look_at_yaw_pitch(&mut self, dx: f32, dy: f32, sensitivity: f32, invert: bool) {
-        self.yaw += dx * sensitivity;
-        let dy = if invert { -dy } else { dy };
-        self.pitch -= dy * sensitivity;
+        let sign = if invert { -1.0 } else { 1.0 };
+        self.yaw += dx * sensitivity * sign;
+        self.pitch -= dy * sensitivity * sign;
         self.pitch = self.pitch.clamp(-1.53, 1.53);
         if self.yaw > std::f32::consts::TAU {
             self.yaw -= std::f32::consts::TAU;
@@ -375,5 +375,24 @@ mod tests {
             top
         );
         assert!(player.on_ground);
+    }
+
+    #[test]
+    fn mouse_look_direction_and_inversion() {
+        let mut normal = Player::new(Vec3::ZERO);
+        normal.yaw = 0.0;
+        normal.pitch = 0.0;
+        // Natural input: right (dx > 0) and up (dy < 0 after macroquad's
+        // last-current delta is negated by the game loop).
+        normal.look_at_yaw_pitch(1.0, -1.0, 0.1, false);
+        assert!(normal.yaw > 0.0, "right should turn right");
+        assert!(normal.pitch > 0.0, "up should look up");
+
+        let mut inverted = Player::new(Vec3::ZERO);
+        inverted.yaw = 0.0;
+        inverted.pitch = 0.0;
+        inverted.look_at_yaw_pitch(1.0, -1.0, 0.1, true);
+        assert!(inverted.yaw < 0.0, "inverted X should turn left");
+        assert!(inverted.pitch < 0.0, "inverted Y should look down");
     }
 }

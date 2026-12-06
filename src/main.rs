@@ -83,7 +83,7 @@ impl Default for Settings {
             brush: 1.6,
             // Touchpads produce much smaller deltas than a gaming mouse.
             sensitivity: 0.1000,
-            invert_mouse: false,
+            invert_mouse: true,
             show_debug: false,
         }
     }
@@ -2554,13 +2554,17 @@ impl Game {
         _texture: &Texture2D,
     ) {
         if !self.ignore_look {
-            let delta = mouse_delta_position();
-            if delta.length_squared() > 0.0 && delta.length() < 300.0 {
+            // macroquad returns (last - current), i.e. the opposite of the
+            // physical mouse movement. Negate it so right looks right and up
+            // looks up. The "invert" option then flips both axes.
+            let delta = -mouse_delta_position();
+            if delta.length_squared() > 0.0 && delta.length() < 3.0 {
                 let invert = settings.invert_mouse;
+                let look_speed = settings.sensitivity * 12.0;
                 self.player.look_at_yaw_pitch(
                     delta.x,
                     delta.y,
-                    settings.sensitivity,
+                    look_speed,
                     invert,
                 );
             }
@@ -3914,7 +3918,7 @@ impl Game {
         }
         self.ui.toggle(
             Rect::new(right_x + 200.0, ty, col_w - 200.0, 32.0),
-            "INVERTIR RATON",
+            "INVERTIR X/Y",
             &mut settings.invert_mouse,
         );
         let mut third = self.third_person;

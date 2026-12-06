@@ -96,6 +96,7 @@ cargo build --release
 | Correr | `Shift` |
 | Activar/desactivar vuelo | `F` |
 | Cambiar cámara (tercera/primera persona) | `F5` |
+| Invertir ejes del ratón (X/Y) | Menú → **INVERTIR X/Y** |
 | Excavar | Clic izquierdo |
 | Colocar materia / pieza / verter fluido | Clic derecho |
 | Rueda de herramientas (Pincel / Pared / Piso / Agua / Lava) | `G`, o clic en el inventario |
@@ -159,7 +160,7 @@ voxel-realms/
 - Primera persona por defecto; tercera persona con avatar mediante `F5`. La rueda de herramientas se abre con `G` y el inventario con `E`.
 - Cubeta de agua y lava probadas: ambas caen y se extienden; la lava fluye más despacio y queda más espesa.
 - Árboles de malla con tronco, ramas y follaje revisados visualmente en el mundo plano.
-- Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
+- Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **invertido por defecto en X e Y**; desmarca **INVERTIR X/Y** para el modo natural.
 - `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).
 
 ## Licencia

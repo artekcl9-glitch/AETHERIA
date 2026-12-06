@@ -45,7 +45,9 @@ float fbm2(vec2 p) {
 }
 
 void main() {
-    vec2 s = v_uv * 2.0 - 1.0;
+    // Texture coordinates have their origin at the top of the screen, while
+    // the sky's up vector points towards the top, so flip the vertical axis.
+    vec2 s = vec2(v_uv.x * 2.0 - 1.0, 1.0 - v_uv.y * 2.0);
     vec3 dir = normalize(u_forward
         + u_right * (s.x * u_tan_half_fov * u_aspect)
         + u_up * (s.y * u_tan_half_fov));

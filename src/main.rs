@@ -640,7 +640,7 @@ enum BuildTool {
 impl BuildTool {
     fn label(self) -> &'static str {
         match self {
-            BuildTool::Sphere => "Esfera",
+            BuildTool::Sphere => "Pincel",
             BuildTool::Wall => "Pared",
             BuildTool::Floor => "Piso",
         }
@@ -2319,11 +2319,12 @@ impl Game {
 
         let selected = inventory.selected_stack();
         let mode = if self.build_tool == BuildTool::Sphere {
-            "Modo Esfera   |   G cambiar a pared/piso".to_owned()
+            "Modo Pincel   |   G cambiar a pared/piso".to_owned()
         } else {
             format!(
-                "Modo {}  {} grados   |   G cambiar   |   R rotar",
+                "Modo {} de {}  {} grados   |   G cambiar   |   R rotar",
                 self.build_tool.label(),
+                selected.substance.name(),
                 self.piece_rotation * 90
             )
         };
@@ -2393,10 +2394,17 @@ impl Game {
         draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.008, 0.012, 0.018, 0.58));
 
         let panel_w = 860.0f32.min(sw - 40.0);
-        let panel_h = 480.0f32.min(sh - 30.0);
+        let panel_h = 590.0f32.min(sh - 30.0);
         let px = (sw - panel_w) * 0.5;
         let py = (sh - panel_h) * 0.5;
         ui::panel(Rect::new(px, py, panel_w, panel_h));
+
+        if is_key_pressed(KeyCode::G) {
+            self.build_tool = self.build_tool.next();
+        }
+        if is_key_pressed(KeyCode::R) {
+            self.piece_rotation = (self.piece_rotation + 1) % 4;
+        }
 
         ui::text_at(
             "INVENTARIO",
@@ -2406,7 +2414,7 @@ impl Game {
             Color::new(0.96, 0.90, 0.76, 1.0),
         );
         ui::text_at(
-            "10 espacios. Clic en un espacio para elegirlo.",
+            "10 espacios de materia. Elige la herramienta abajo.",
             px + 41.0,
             py + 78.0,
             15.0,
@@ -2414,11 +2422,18 @@ impl Game {
         );
         let selected = inventory.selected_stack();
         ui::right_text(
-            &format!("Elegido: {}", selected.substance.name()),
+            &format!("Materia: {}", selected.substance.name()),
             px + panel_w - 40.0,
             py + 50.0,
             16.0,
             ui::ACCENT,
+        );
+        ui::right_text(
+            &format!("Herramienta: {}", self.build_tool.label()),
+            px + panel_w - 40.0,
+            py + 72.0,
+            14.0,
+            Color::new(0.72, 0.78, 0.74, 0.92),
         );
 
         let slot_w = 136.0f32;
@@ -2547,10 +2562,141 @@ impl Game {
             }
         }
 
+        // Separate build-tool items.
         ui::text_at(
-            "E / I / ESC vuelve al juego   -   1..9 y 0 tambien eligen espacio",
+            "HERRAMIENTAS DE CONSTRUCCION",
+            x0,
+            py + 382.0,
+            16.0,
+            ui::ACCENT,
+        );
+        let base = selected.substance.ui_color();
+        let dark = Color::new(base.r * 0.55, base.g * 0.55, base.b * 0.55, 1.0);
+        let light = Color::new(
+            (base.r + 0.18).min(1.0),
+            (base.g + 0.18).min(1.0),
+            (base.b + 0.16).min(1.0),
+            1.0,
+        );
+        let tool_w = 236.0f32;
+        let tool_gap = 18.0f32;
+        let tool_h = 110.0f32;
+        let tools = [BuildTool::Sphere, BuildTool::Wall, BuildTool::Floor];
+        let tools_w = 3.0 * tool_w + 2.0 * tool_gap;
+        let tx0 = px + (panel_w - tools_w) * 0.5;
+        let ty = py + 400.0;
+        for (k, tool) in tools.iter().enumerate() {
+            let rect = Rect::new(tx0 + k as f32 * (tool_w + tool_gap), ty, tool_w, tool_h);
+            let hover = rect.contains(vec2(mx, my));
+            let active = self.build_tool == *tool;
+            if hover {
+                self.ui.hover = true;
+            }
+            if hover && is_mouse_button_pressed(MouseButton::Left) {
+                self.build_tool = *tool;
+            }
+            let fill = if active {
+                Color::new(0.17, 0.15, 0.10, 0.98)
+            } else if hover {
+                Color::new(0.12, 0.14, 0.16, 0.96)
+            } else {
+                Color::new(0.065, 0.078, 0.092, 0.94)
+            };
+            draw_rectangle(rect.x, rect.y, rect.w, rect.h, fill);
+            draw_rectangle_lines(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                if active { 2.4 } else { 1.2 },
+                if active {
+                    Color::new(0.98, 0.80, 0.40, 1.0)
+                } else if hover {
+                    Color::new(0.80, 0.72, 0.52, 0.95)
+                } else {
+                    Color::new(0.36, 0.40, 0.40, 0.65)
+                },
+            );
+            let label = tool.label();
+            let ld = measure_text(label, None, 17, 1.0);
+            draw_text(
+                label,
+                rect.x + (rect.w - ld.width) * 0.5,
+                ty + 24.0,
+                17.0,
+                Color::new(0.94, 0.92, 0.84, 0.98),
+            );
+            let cx = rect.x + rect.w * 0.5;
+            match *tool {
+                BuildTool::Sphere => {
+                    draw_circle(cx, ty + 58.0, 23.0, dark);
+                    draw_circle(cx - 4.0, ty + 54.0, 19.0, base);
+                    draw_circle(cx - 8.0, ty + 50.0, 8.0, light);
+                }
+                BuildTool::Wall => {
+                    draw_rectangle(cx - 14.0, ty + 34.0, 28.0, 50.0, base);
+                    draw_rectangle_lines(cx - 14.0, ty + 34.0, 28.0, 50.0, 1.0, dark);
+                    draw_triangle(
+                        vec2(cx + 14.0, ty + 34.0),
+                        vec2(cx + 22.0, ty + 28.0),
+                        vec2(cx + 22.0, ty + 78.0),
+                        dark,
+                    );
+                    draw_triangle(
+                        vec2(cx + 14.0, ty + 34.0),
+                        vec2(cx + 22.0, ty + 78.0),
+                        vec2(cx + 14.0, ty + 84.0),
+                        dark,
+                    );
+                }
+                BuildTool::Floor => {
+                    let p0 = vec2(cx - 38.0, ty + 52.0);
+                    let p1 = vec2(cx - 6.0, ty + 38.0);
+                    let p2 = vec2(cx + 38.0, ty + 50.0);
+                    let p3 = vec2(cx + 6.0, ty + 66.0);
+                    draw_triangle(p0, p1, p2, base);
+                    draw_triangle(p0, p2, p3, base);
+                    draw_line(p0.x, p0.y, p1.x, p1.y, 1.0, dark);
+                    draw_line(p1.x, p1.y, p2.x, p2.y, 1.0, dark);
+                    draw_line(p2.x, p2.y, p3.x, p3.y, 1.0, dark);
+                    draw_line(p3.x, p3.y, p0.x, p0.y, 1.0, dark);
+                }
+            }
+            let hint = if *tool == BuildTool::Sphere {
+                "esfera de materia"
+            } else {
+                "R: girar 90 grados"
+            };
+            let hd = measure_text(hint, None, 12, 1.0);
+            draw_text(
+                hint,
+                rect.x + (rect.w - hd.width) * 0.5,
+                ty + 100.0,
+                12.0,
+                Color::new(0.58, 0.64, 0.62, 0.95),
+            );
+            if hover {
+                draw_rectangle(
+                    rect.x,
+                    rect.y + rect.h - 3.0,
+                    rect.w,
+                    3.0,
+                    Color::new(0.98, 0.80, 0.40, 0.75),
+                );
+            }
+        }
+
+        ui::text_at(
+            "Las piezas usan la materia elegida y gastan 1 unidad.",
             px + 40.0,
-            py + panel_h - 18.0,
+            py + panel_h - 36.0,
+            13.0,
+            Color::new(0.64, 0.70, 0.66, 0.92),
+        );
+        ui::text_at(
+            "E / I / ESC vuelve   -   1..9 y 0 eligen materia   -   G cambia herramienta",
+            px + 40.0,
+            py + panel_h - 16.0,
             14.0,
             Color::new(0.55, 0.62, 0.60, 0.92),
         );

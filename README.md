@@ -16,9 +16,9 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
-- **Piezas rectas**: paredes y pisos finos, no voxélicos, colocados con el material elegido. Se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
+- **Piezas rectas como herramientas separadas**: en el inventario aparecen **Pincel**, **Pared** y **Piso** en su propia fila. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada (y gastan 1 unidad), se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
-- **Pantalla de inventario** (`E` o `I`): los 10 espacios en grande, con nombre, cantidad y selección con un clic. También admite `1`…`9` y `0`.
+- **Pantalla de inventario** (`E` o `I`): los 10 espacios de materia en grande, con nombre, cantidad y selección con un clic, más la fila de herramientas **Pincel / Pared / Piso**.
 - **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
 - **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. `V` alterna tercera/primera persona; también se cambia desde el menú.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
@@ -87,7 +87,7 @@ cargo build --release
 | Cambiar cámara (tercera/primera persona) | `V` |
 | Excavar | Clic izquierdo |
 | Colocar materia / pieza | Clic derecho |
-| Cambiar herramienta (esfera / pared / piso) | `G` |
+| Cambiar herramienta (Pincel / Pared / Piso) | `G` o clic en el inventario |
 | Rotar la pieza 90° | `R` |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
 | Abrir/cerrar inventario | `E` o `I` |
@@ -137,6 +137,7 @@ voxel-realms/
 - Compilación en modo `release` sin warnings.
 - Shaders validados con `glslangValidator`.
 - Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo mundo plano, avatar en tercera persona, piezas rectas, menú, inventario y efectos de agua.
+- Corregida la orientación vertical del cielo: antes el eje Y del quad de pantalla estaba invertido y las nubes aparecían abajo; ahora el cénit y las nubes quedan arriba al mirar hacia arriba o al subir la cámara.
 - Inventario comprobado: 10 espacios, con `0` mapeado al décimo.
 - Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
 - `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).

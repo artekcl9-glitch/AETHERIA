@@ -1,0 +1,78 @@
+#version 100
+precision highp float;
+
+varying vec3 v_world;
+varying vec2 v_uv;
+varying float v_dist;
+
+uniform vec3 u_camera_pos;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform vec3 u_sky_color;
+uniform vec3 u_fog_color;
+uniform float u_fog_density;
+uniform float u_underwater;
+uniform float u_exposure;
+uniform float u_time;
+
+float wave(vec2 p, float t) {
+    return sin(p.x * 0.31 + t * 0.85) * 0.065
+        + sin(p.y * 0.47 - t * 0.63) * 0.045
+        + sin((p.x + p.y) * 0.17 + t * 0.41) * 0.075;
+}
+
+float hash12(vec2 p) {
+    vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+void main() {
+    vec2 p = v_world.xz;
+    float eps = 0.18;
+    float h0 = wave(p, u_time);
+    float hx = wave(p + vec2(eps, 0.0), u_time);
+    float hz = wave(p + vec2(0.0, eps), u_time);
+
+    // Two scales of ripples for a less geometric normal.
+    float rip = (hash12(floor(p * 2.0) + floor(u_time * 3.0)) - 0.5) * 0.035;
+    vec3 N = normalize(vec3(-(hx - h0) / eps + rip, 1.0, -(hz - h0) / eps - rip));
+    if (u_underwater > 0.5) {
+        N = -N;
+    }
+
+    vec3 V = normalize(u_camera_pos - v_world);
+    vec3 L = normalize(u_sun_dir);
+    float fres = pow(1.0 - clamp(dot(N, V), 0.0, 1.0), 5.0);
+    fres = 0.025 + 0.975 * fres;
+
+    vec3 deep = vec3(0.008, 0.052, 0.080);
+    vec3 shallow = vec3(0.022, 0.17, 0.20);
+    vec3 reflection = u_sky_color * 0.50 + u_sun_color * 0.16;
+    vec3 color = mix(mix(deep, shallow, 0.40), reflection, fres);
+
+    vec3 H = normalize(L + V);
+    float spec = pow(max(dot(N, H), 0.0), 420.0) * 1.7;
+    color += u_sun_color * spec;
+
+    // A hint of foam/sparkle on wave crests.
+    float crest = smoothstep(0.10, 0.16, h0);
+    color += vec3(0.28, 0.36, 0.38) * crest * 0.12;
+
+    float alpha = mix(0.62, 0.96, fres);
+    if (u_underwater > 0.5) {
+        color = mix(color, vec3(0.02, 0.12, 0.15), 0.4);
+        alpha = mix(alpha, 0.72, 0.6);
+    }
+
+    float fog = 1.0 - exp(-pow(v_dist * u_fog_density, 2.0));
+    fog = clamp(fog, 0.0, 0.97);
+    color = mix(color, u_fog_color, fog);
+    alpha = mix(alpha, 0.97, fog * 0.6);
+
+    color *= u_exposure;
+    color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+    color = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));
+
+    gl_FragColor = vec4(color, alpha);
+}

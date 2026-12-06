@@ -1,0 +1,353 @@
+//! Chunk meshing with marching tetrahedra.
+//!
+//! Each lattice cube is split into six tetrahedra. A fixed decomposition
+//! gives every shared cube face the same diagonal, so neighbouring chunks
+//! produce watertight surfaces without a huge marching-cubes table.
+
+use macroquad::prelude::*;
+use std::collections::HashMap;
+
+use crate::inventory::Substance;
+use crate::world;
+use crate::world::{World, CHUNK_SIZE};
+
+const TETS: [[usize; 4]; 6] = [
+    [0, 1, 3, 7],
+    [0, 3, 2, 7],
+    [0, 2, 6, 7],
+    [0, 6, 4, 7],
+    [0, 4, 5, 7],
+    [0, 5, 1, 7],
+];
+
+#[inline]
+fn corner(i: usize) -> IVec3 {
+    ivec3(
+        (i & 1) as i32,
+        ((i >> 1) & 1) as i32,
+        ((i >> 2) & 1) as i32,
+    )
+}
+
+pub fn build_chunk_mesh(world: &World, chunk: IVec3, texture: &Texture2D) -> Vec<Mesh> {
+    if chunk.x < 0
+        || chunk.y < 0
+        || chunk.z < 0
+        || chunk.x >= crate::world::CHUNKS_X
+        || chunk.y >= crate::world::CHUNKS_Y
+        || chunk.z >= crate::world::CHUNKS_Z
+    {
+        return Vec::new();
+    }
+
+    let base = chunk * CHUNK_SIZE;
+    let mut builder = MeshBuilder::new(world, texture.clone());
+
+    for cy in 0..CHUNK_SIZE {
+        for cx in 0..CHUNK_SIZE {
+            for cz in 0..CHUNK_SIZE {
+                let cell = base + ivec3(cx, cy, cz);
+                let mut dens = [0.0f32; 8];
+                let mut pts = [Vec3::ZERO; 8];
+                let mut mask = 0u8;
+                for (i, d) in dens.iter_mut().enumerate() {
+                    let o = corner(i);
+                    let g = cell + o;
+                    *d = world.grid_density(g.x, g.y, g.z);
+                    pts[i] = g.as_vec3();
+                    if *d > 0.0 {
+                        mask |= 1 << i;
+                    }
+                }
+                if mask == 0 || mask == 255 {
+                    continue;
+                }
+                for tet in TETS {
+                    builder.process_tet(
+                        [pts[tet[0]], pts[tet[1]], pts[tet[2]], pts[tet[3]]],
+                        [dens[tet[0]], dens[tet[1]], dens[tet[2]], dens[tet[3]]],
+                    );
+                }
+            }
+        }
+    }
+
+    builder.finish()
+}
+
+struct MeshBuilder<'a> {
+    world: &'a World,
+    texture: Texture2D,
+    vertices: Vec<Vertex>,
+    indices: Vec<u16>,
+    cache: HashMap<[i32; 3], u16>,
+    parts: Vec<Mesh>,
+}
+
+impl<'a> MeshBuilder<'a> {
+    fn new(world: &'a World, texture: Texture2D) -> Self {
+        Self {
+            world,
+            texture,
+            vertices: Vec::with_capacity(4096),
+            indices: Vec::with_capacity(8192),
+            cache: HashMap::with_capacity(4096),
+            parts: Vec::new(),
+        }
+    }
+
+    fn finish(mut self) -> Vec<Mesh> {
+        self.flush();
+        self.parts
+    }
+
+    fn flush(&mut self) {
+        if self.vertices.is_empty() || self.indices.is_empty() {
+            return;
+        }
+        self.parts.push(Mesh {
+            vertices: std::mem::take(&mut self.vertices),
+            indices: std::mem::take(&mut self.indices),
+            texture: Some(self.texture.clone()),
+        });
+        self.cache.clear();
+    }
+
+    fn add_triangle(&mut self, a: Vec3, b: Vec3, c: Vec3) {
+        if self.vertices.len() + 3 > 60_000 {
+            self.flush();
+        }
+        let ia = self.vertex(a);
+        let ib = self.vertex(b);
+        let ic = self.vertex(c);
+
+        // Keep winding consistent with the outward normal.
+        let pa = self.vertices[ia as usize].position;
+        let pb = self.vertices[ib as usize].position;
+        let pc = self.vertices[ic as usize].position;
+        let face = (pb - pa).cross(pc - pa);
+        let na = vec3(
+            self.vertices[ia as usize].normal.x,
+            self.vertices[ia as usize].normal.y,
+            self.vertices[ia as usize].normal.z,
+        );
+        let nb = vec3(
+            self.vertices[ib as usize].normal.x,
+            self.vertices[ib as usize].normal.y,
+            self.vertices[ib as usize].normal.z,
+        );
+        let nc = vec3(
+            self.vertices[ic as usize].normal.x,
+            self.vertices[ic as usize].normal.y,
+            self.vertices[ic as usize].normal.z,
+        );
+        if face.dot(na + nb + nc) < 0.0 {
+            self.indices.extend_from_slice(&[ia, ic, ib]);
+        } else {
+            self.indices.extend_from_slice(&[ia, ib, ic]);
+        }
+    }
+
+    fn vertex(&mut self, pos: Vec3) -> u16 {
+        let key = [
+            (pos.x * 1024.0).round() as i32,
+            (pos.y * 1024.0).round() as i32,
+            (pos.z * 1024.0).round() as i32,
+        ];
+        if let Some(&idx) = self.cache.get(&key) {
+            return idx;
+        }
+        if self.vertices.len() >= 65_000 {
+            self.flush();
+        }
+
+        let grad = self.world.gradient_at(pos);
+        let mut normal = (-grad).normalize_or_zero();
+        if normal.length_squared() < 0.1 {
+            normal = vec3(0.0, 1.0, 0.0);
+        }
+
+        let mut substance = self.world.substance_at(pos - normal * 0.42);
+        if !substance.is_solid() {
+            // The sample can land in an air cell even though the surface is
+            // solid; probe a little deeper and then around the point.
+            for depth in [0.8f32, 1.3, 0.25] {
+                let s = self.world.substance_at(pos - normal * depth);
+                if s.is_solid() {
+                    substance = s;
+                    break;
+                }
+            }
+            if !substance.is_solid() {
+                substance = Substance::Stone;
+            }
+        }
+
+        // Cheap ambient occlusion: if the "outward" direction is still solid
+        // this vertex sits under an overhang or inside a cave.
+        let outward = self.world.density_at(pos + normal * 0.9);
+        let ao = if outward > 0.0 {
+            (1.0 - (outward * 0.5).min(0.6)).clamp(0.35, 1.0)
+        } else {
+            1.0
+        };
+
+        let color = terrain_color(self.world, substance, pos, normal);
+        let col = [
+            (color.x.clamp(0.0, 1.0) * 255.0) as u8,
+            (color.y.clamp(0.0, 1.0) * 255.0) as u8,
+            (color.z.clamp(0.0, 1.0) * 255.0) as u8,
+            (ao * 255.0) as u8,
+        ];
+
+        let idx = self.vertices.len() as u16;
+        self.vertices.push(Vertex {
+            position: pos,
+            uv: vec2(0.0, 0.0),
+            color: col,
+            normal: vec4(normal.x, normal.y, normal.z, substance.id() as f32),
+        });
+        self.cache.insert(key, idx);
+        idx
+    }
+
+    fn process_tet(&mut self, pts: [Vec3; 4], dens: [f32; 4]) {
+        let mut inside = [0usize; 4];
+        let mut inside_count = 0usize;
+        for (i, d) in dens.iter().enumerate() {
+            if *d > 0.0 {
+                inside[inside_count] = i;
+                inside_count += 1;
+            }
+        }
+
+        #[inline]
+        fn edge_point(pa: Vec3, pb: Vec3, da: f32, db: f32) -> Vec3 {
+            let denom = da - db;
+            let t = if denom.abs() < 1e-6 {
+                0.5
+            } else {
+                (da / denom).clamp(0.0, 1.0)
+            };
+            pa + (pb - pa) * t
+        }
+
+        match inside_count {
+            1 => {
+                let a = inside[0];
+                let others: Vec<usize> = (0..4).filter(|&i| i != a).collect();
+                let p0 = edge_point(pts[a], pts[others[0]], dens[a], dens[others[0]]);
+                let p1 = edge_point(pts[a], pts[others[1]], dens[a], dens[others[1]]);
+                let p2 = edge_point(pts[a], pts[others[2]], dens[a], dens[others[2]]);
+                self.add_triangle(p0, p1, p2);
+            }
+            3 => {
+                let outside = (0..4).find(|&i| dens[i] <= 0.0).unwrap_or(0);
+                let inside_idx: Vec<usize> = (0..4).filter(|&i| i != outside).collect();
+                let p0 = edge_point(
+                    pts[outside],
+                    pts[inside_idx[0]],
+                    dens[outside],
+                    dens[inside_idx[0]],
+                );
+                let p1 = edge_point(
+                    pts[outside],
+                    pts[inside_idx[1]],
+                    dens[outside],
+                    dens[inside_idx[1]],
+                );
+                let p2 = edge_point(
+                    pts[outside],
+                    pts[inside_idx[2]],
+                    dens[outside],
+                    dens[inside_idx[2]],
+                );
+                self.add_triangle(p0, p1, p2);
+            }
+            2 => {
+                let a = inside[0];
+                let b = inside[1];
+                let outside: Vec<usize> = (0..4).filter(|&i| dens[i] <= 0.0).collect();
+                let c = outside[0];
+                let d = outside[1];
+                let p_ac = edge_point(pts[a], pts[c], dens[a], dens[c]);
+                let p_ad = edge_point(pts[a], pts[d], dens[a], dens[d]);
+                let p_bd = edge_point(pts[b], pts[d], dens[b], dens[d]);
+                let p_bc = edge_point(pts[b], pts[c], dens[b], dens[c]);
+                self.add_triangle(p_ac, p_ad, p_bd);
+                self.add_triangle(p_ac, p_bd, p_bc);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn terrain_color(world: &World, substance: Substance, p: Vec3, normal: Vec3) -> Vec3 {
+    let seed = world.params.seed;
+    let n1 = world::value_noise3(seed ^ 0x1234_5678, p.x * 0.55, p.y * 0.55, p.z * 0.55) - 0.5;
+    let n2 = world::value_noise3(seed ^ 0x8765_4321, p.x * 2.3, p.y * 2.3, p.z * 2.3) - 0.5;
+    let tint = 1.0 + n1 * 0.30 + n2 * 0.11;
+    let mut c = substance.base_color() * tint;
+
+    let slope = normal.y.clamp(0.0, 1.0);
+    if substance == Substance::Grass && slope < 0.66 {
+        let t = ((0.66 - slope) / 0.66) * 0.85;
+        c = c.lerp(Substance::Dirt.base_color() * 0.92, t);
+    } else if substance == Substance::Snow && slope < 0.48 {
+        let t = ((0.48 - slope) / 0.48) * 0.8;
+        c = c.lerp(Substance::Stone.base_color(), t);
+    } else if substance == Substance::Sand && p.y < world.params.sea_level - 1.5 {
+        c = c.lerp(Substance::Clay.base_color(), 0.35);
+    } else if substance == Substance::Grass && p.y > world.params.sea_level + 22.0 {
+        c = c.lerp(vec3(0.26, 0.32, 0.15), 0.35);
+    }
+
+    // Darken deep cave walls slightly (the shader adds the actual darkness).
+    if p.y < world.params.sea_level - 6.0 {
+        c *= 0.86;
+    }
+    c
+}
+
+/// A large, gently tessellated water plane. The actual waves and normals are
+/// calculated in the water shader, the vertices only need enough density for
+/// the displacement to look smooth.
+pub fn build_water_mesh(world: &World, texture: &Texture2D) -> Mesh {
+    let sea = world.params.sea_level;
+    let segments = 72;
+    let margin = 24.0;
+    let x0 = -margin;
+    let z0 = -margin;
+    let span = crate::world::WORLD_X as f32 + margin * 2.0;
+    let step = span / segments as f32;
+
+    let mut vertices = Vec::with_capacity((segments + 1) * (segments + 1));
+    let mut indices = Vec::with_capacity(segments * segments * 6);
+    for iz in 0..=segments {
+        for ix in 0..=segments {
+            let x = x0 + ix as f32 * step;
+            let z = z0 + iz as f32 * step;
+            vertices.push(Vertex {
+                position: vec3(x, sea, z),
+                uv: vec2(ix as f32 / segments as f32, iz as f32 / segments as f32),
+                color: [150, 205, 215, 255],
+                normal: vec4(0.0, 1.0, 0.0, 0.0),
+            });
+        }
+    }
+    let stride = (segments + 1) as u16;
+    for iz in 0..segments as u16 {
+        for ix in 0..segments as u16 {
+            let a = iz * stride + ix;
+            let b = a + 1;
+            let c = a + stride;
+            let d = c + 1;
+            indices.extend_from_slice(&[a, c, b, b, c, d]);
+        }
+    }
+    Mesh {
+        vertices,
+        indices,
+        texture: Some(texture.clone()),
+    }
+}

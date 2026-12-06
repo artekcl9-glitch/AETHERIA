@@ -1,0 +1,1678 @@
+//! AETHERIA - a smooth, continuous world in the spirit of Minecraft.
+//!
+//! The terrain is a signed density field meshed with marching tetrahedra, so
+//! there are no cubes: hills, caves, cliffs and trees are all organic surfaces.
+//! Everything visual is driven by three built-in GLSL shader programs.
+
+mod inventory;
+mod mesher;
+mod player;
+mod ui;
+mod world;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+
+use macroquad::miniquad::{
+    BlendFactor, BlendState, BlendValue, CullFace, Equation,
+};
+use macroquad::prelude::*;
+
+use inventory::{Inventory, Substance};
+use player::Player;
+use world::{World, WorldParams, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SIZE};
+
+fn window_conf() -> Conf {
+    Conf {
+        window_title: "AETHERIA - mundos libres".to_owned(),
+        window_width: 1280,
+        window_height: 720,
+        window_resizable: true,
+        sample_count: 4,
+        high_dpi: false,
+        ..Default::default()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Settings {
+    seed: u32,
+    sea_level: f32,
+    amplitude: f32,
+    caves: f32,
+    overhang: f32,
+
+    time_hours: f32,
+    time_speed: f32,
+
+    render_distance: i32,
+    fog: f32,
+    exposure: f32,
+    gravity: f32,
+    brush: f32,
+    sensitivity: f32,
+    invert_mouse: bool,
+    show_debug: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            seed: 20260214,
+            sea_level: 30.0,
+            amplitude: 1.0,
+            caves: 1.0,
+            overhang: 3.6,
+            time_hours: 10.4,
+            time_speed: 0.035,
+            render_distance: 5,
+            fog: 0.0050,
+            exposure: 0.95,
+            gravity: 21.0,
+            brush: 1.6,
+            sensitivity: 0.0024,
+            invert_mouse: false,
+            show_debug: false,
+        }
+    }
+}
+
+impl Settings {
+    fn world_params(&self) -> WorldParams {
+        WorldParams {
+            seed: self.seed,
+            sea_level: self.sea_level,
+            amplitude: self.amplitude,
+            caves: self.caves,
+            overhang: self.overhang,
+        }
+    }
+
+    fn pending_world_changes(&self, world: &World) -> bool {
+        let p = &world.params;
+        self.seed != p.seed
+            || (self.sea_level - p.sea_level).abs() > 1e-4
+            || (self.amplitude - p.amplitude).abs() > 1e-4
+            || (self.caves - p.caves).abs() > 1e-4
+            || (self.overhang - p.overhang).abs() > 1e-4
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Shader programs
+// ---------------------------------------------------------------------------
+
+struct Materials {
+    terrain: Material,
+    water: Material,
+    sky: Material,
+}
+
+fn load_materials() -> Materials {
+    let terrain = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/terrain.vert"),
+            fragment: include_str!("../shaders/terrain.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Back,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                ..Default::default()
+            },
+            uniforms: vec![
+                UniformDesc::new("u_camera_pos", UniformType::Float3),
+                UniformDesc::new("u_sun_dir", UniformType::Float3),
+                UniformDesc::new("u_sun_color", UniformType::Float3),
+                UniformDesc::new("u_sky_color", UniformType::Float3),
+                UniformDesc::new("u_ground_color", UniformType::Float3),
+                UniformDesc::new("u_fog_color", UniformType::Float3),
+                UniformDesc::new("u_fog_density", UniformType::Float1),
+                UniformDesc::new("u_water_level", UniformType::Float1),
+                UniformDesc::new("u_underwater", UniformType::Float1),
+                UniformDesc::new("u_exposure", UniformType::Float1),
+                UniformDesc::new("u_time", UniformType::Float1),
+            ],
+            textures: vec![],
+        },
+    )
+    .expect("terrain shader failed to compile");
+
+    let water = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/water.vert"),
+            fragment: include_str!("../shaders/water.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Less,
+                // miniquad only enables the depth test when depth write is on,
+                // so keep it on for water as well (it is drawn after the land).
+                depth_write: true,
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                alpha_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Zero,
+                    BlendFactor::One,
+                )),
+                ..Default::default()
+            },
+            uniforms: vec![
+                UniformDesc::new("u_camera_pos", UniformType::Float3),
+                UniformDesc::new("u_sun_dir", UniformType::Float3),
+                UniformDesc::new("u_sun_color", UniformType::Float3),
+                UniformDesc::new("u_sky_color", UniformType::Float3),
+                UniformDesc::new("u_fog_color", UniformType::Float3),
+                UniformDesc::new("u_fog_density", UniformType::Float1),
+                UniformDesc::new("u_underwater", UniformType::Float1),
+                UniformDesc::new("u_exposure", UniformType::Float1),
+                UniformDesc::new("u_time", UniformType::Float1),
+            ],
+            textures: vec![],
+        },
+    )
+    .expect("water shader failed to compile");
+
+    let sky = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/sky.vert"),
+            fragment: include_str!("../shaders/sky.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Always,
+                depth_write: false,
+                ..Default::default()
+            },
+            uniforms: vec![
+                UniformDesc::new("u_forward", UniformType::Float3),
+                UniformDesc::new("u_right", UniformType::Float3),
+                UniformDesc::new("u_up", UniformType::Float3),
+                UniformDesc::new("u_tan_half_fov", UniformType::Float1),
+                UniformDesc::new("u_aspect", UniformType::Float1),
+                UniformDesc::new("u_zenith", UniformType::Float3),
+                UniformDesc::new("u_horizon", UniformType::Float3),
+                UniformDesc::new("u_sun_color", UniformType::Float3),
+                UniformDesc::new("u_sun_dir", UniformType::Float3),
+                UniformDesc::new("u_time", UniformType::Float1),
+                UniformDesc::new("u_night", UniformType::Float1),
+                UniformDesc::new("u_underwater", UniformType::Float1),
+            ],
+            textures: vec![],
+        },
+    )
+    .expect("sky shader failed to compile");
+
+    Materials {
+        terrain,
+        water,
+        sky,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Loading screen / progressive world generation
+// ---------------------------------------------------------------------------
+
+struct Loading {
+    rx: Option<Receiver<World>>,
+    world: Option<World>,
+    meshes: HashMap<IVec3, Vec<Mesh>>,
+    queue: Vec<IVec3>,
+    next: usize,
+    total: usize,
+    render_distance: i32,
+    spawn: Vec3,
+    label: &'static str,
+    started_at: f64,
+}
+
+impl Loading {
+    fn start(params: WorldParams, render_distance: i32, label: &'static str) -> Self {
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let world = World::new(params);
+            let _ = tx.send(world);
+        });
+        Self {
+            rx: Some(rx),
+            world: None,
+            meshes: HashMap::new(),
+            queue: Vec::new(),
+            next: 0,
+            total: 0,
+            render_distance,
+            spawn: Vec3::ZERO,
+            label,
+            started_at: get_time(),
+        }
+    }
+
+    fn update(&mut self, texture: &Texture2D, budget: usize) -> bool {
+        if self.world.is_none() {
+            if let Some(rx) = &self.rx {
+                match rx.try_recv() {
+                    Ok(world) => {
+                        self.spawn = world.find_spawn();
+                        if std::env::var("AETHERIA_STATS").is_ok() {
+                            let sea = world.params.sea_level;
+                            let mut land = 0usize;
+                            let mut hmin = f32::MAX;
+                            let mut hmax = f32::MIN;
+                            for &h in &world.heights {
+                                if h > sea {
+                                    land += 1;
+                                }
+                                hmin = hmin.min(h);
+                                hmax = hmax.max(h);
+                            }
+                            let total = world.heights.len().max(1);
+                            println!(
+                                "stats: land {:.1}%  height {:.1}..{:.1}  sea {:.1}  spawn {:?}",
+                                land as f32 / total as f32 * 100.0,
+                                hmin,
+                                hmax,
+                                sea,
+                                self.spawn
+                            );
+                        }
+                        self.prepare_queue();
+                        self.world = Some(world);
+                    }
+                    Err(TryRecvError::Empty) => {}
+                    Err(TryRecvError::Disconnected) => {
+                        panic!("world generation thread stopped unexpectedly");
+                    }
+                }
+            }
+            return false;
+        }
+
+        for _ in 0..budget {
+            if self.next >= self.queue.len() {
+                break;
+            }
+            let chunk = self.queue[self.next];
+            let mesh = mesher::build_chunk_mesh(
+                self.world.as_ref().unwrap(),
+                chunk,
+                texture,
+            );
+            self.meshes.insert(chunk, mesh);
+            self.next += 1;
+        }
+
+        self.next >= self.queue.len()
+    }
+
+    fn prepare_queue(&mut self) {
+        let radius = self.render_distance as f32 * CHUNK_SIZE as f32 + 22.0;
+        let mut queue = Vec::new();
+        for cy in 0..CHUNKS_Y {
+            for cx in 0..CHUNKS_X {
+                for cz in 0..CHUNKS_Z {
+                    let c = ivec3(cx, cy, cz);
+                    let cc = c.as_vec3() * CHUNK_SIZE as f32
+                        + vec3(
+                            CHUNK_SIZE as f32 * 0.5,
+                            CHUNK_SIZE as f32 * 0.5,
+                            CHUNK_SIZE as f32 * 0.5,
+                        );
+                    let d = cc.distance(self.spawn);
+                    if d <= radius {
+                        queue.push((d, c));
+                    }
+                }
+            }
+        }
+        queue.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.queue = queue.into_iter().map(|(_, c)| c).collect();
+        self.total = self.queue.len();
+    }
+
+    fn progress(&self) -> f32 {
+        if self.world.is_none() {
+            let t = (get_time() - self.started_at) as f32;
+            (0.05 + (t.sin() * 0.5 + 0.5) * 0.12).clamp(0.0, 1.0)
+        } else if self.total > 0 {
+            (self.next as f32 / self.total as f32).clamp(0.0, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    fn draw(&self) {
+        let sw = screen_width();
+        let sh = screen_height();
+        clear_background(Color::new(0.008, 0.014, 0.026, 1.0));
+
+        // Dark atmospheric gradient.
+        let bands = 32;
+        for i in 0..bands {
+            let t = i as f32 / bands as f32;
+            let col = Color::new(
+                0.008 + t * 0.025,
+                0.014 + t * 0.035,
+                0.026 + t * 0.055,
+                1.0,
+            );
+            draw_rectangle(0.0, t * sh, sw, sh / bands as f32 + 1.0, col);
+        }
+
+        // Slow breathing glow behind the title.
+        let pulse = (get_time() as f32 * 0.6).sin() * 0.5 + 0.5;
+        draw_circle(
+            sw * 0.5,
+            sh * 0.30,
+            170.0 + pulse * 18.0,
+            Color::new(0.12, 0.18, 0.24, 0.18),
+        );
+        draw_circle(
+            sw * 0.5,
+            sh * 0.30,
+            100.0,
+            Color::new(0.22, 0.28, 0.29, 0.12),
+        );
+
+        ui::centered_text("A E T H E R I A", sh * 0.30, 64.0, Color::new(0.93, 0.88, 0.72, 1.0));
+        ui::centered_text(
+            "MUNDOS LIBRES SIN BLOQUES",
+            sh * 0.30 + 34.0,
+            18.0,
+            Color::new(0.62, 0.68, 0.68, 1.0),
+        );
+
+        let progress = self.progress();
+        let bar_w = sw.min(620.0) * 0.8;
+        let bar_x = (sw - bar_w) * 0.5;
+        let bar_y = sh * 0.62;
+        draw_rectangle(bar_x - 2.0, bar_y - 2.0, bar_w + 4.0, 18.0, Color::new(0.03, 0.05, 0.06, 1.0));
+        draw_rectangle(bar_x, bar_y, bar_w, 14.0, Color::new(0.10, 0.13, 0.14, 1.0));
+        draw_rectangle(
+            bar_x,
+            bar_y,
+            bar_w * progress,
+            14.0,
+            Color::new(0.86, 0.70, 0.38, 1.0),
+        );
+        draw_rectangle_lines(
+            bar_x - 2.0,
+            bar_y - 2.0,
+            bar_w + 4.0,
+            18.0,
+            1.0,
+            Color::new(0.68, 0.58, 0.36, 0.6),
+        );
+
+        let status = if self.world.is_none() {
+            "TALLANDO CONTINENTES, CUEVAS Y BOSQUES...".to_owned()
+        } else {
+            format!(
+                "MODELANDO EL TERRENO   {}/{}",
+                self.next, self.total
+            )
+        };
+        ui::centered_text(&status, bar_y + 44.0, 16.0, Color::new(0.72, 0.75, 0.72, 1.0));
+        ui::centered_text(
+            self.label,
+            bar_y + 68.0,
+            13.0,
+            Color::new(0.46, 0.52, 0.52, 1.0),
+        );
+
+        ui::centered_text(
+            "Todo esta hecho de densidad y luz: excava, esculpe y construye.",
+            sh - 48.0,
+            15.0,
+            Color::new(0.44, 0.50, 0.50, 1.0),
+        );
+    }
+
+    fn into_parts(self) -> (World, HashMap<IVec3, Vec<Mesh>>, Vec3) {
+        (self.world.unwrap(), self.meshes, self.spawn)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sky / lighting state shared by the shaders
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct SkyInfo {
+    sun_dir: Vec3,
+    light_dir: Vec3,
+    sun_color: Vec3,
+    sky_color: Vec3,
+    ground_color: Vec3,
+    fog_color: Vec3,
+    zenith: Vec3,
+    horizon: Vec3,
+    night: f32,
+    underwater: bool,
+}
+
+fn sky_info(settings: &Settings, world: &World, eye: Vec3) -> SkyInfo {
+    let a = (settings.time_hours - 6.0) / 24.0 * std::f32::consts::TAU;
+    let sun_dir = vec3(a.cos(), a.sin(), 0.26).normalize();
+    let day = world::smoothstep(-0.06, 0.24, sun_dir.y);
+    let twilight = world::smoothstep(-0.36, 0.01, sun_dir.y)
+        * (1.0 - world::smoothstep(0.02, 0.38, sun_dir.y));
+    let night = 1.0 - day;
+
+    let day_zenith = vec3(0.095, 0.225, 0.50);
+    let night_zenith = vec3(0.006, 0.012, 0.032);
+    let sunset_zenith = vec3(0.16, 0.11, 0.25);
+    let day_horizon = vec3(0.56, 0.72, 0.92);
+    let night_horizon = vec3(0.018, 0.030, 0.065);
+    let sunset_horizon = vec3(0.95, 0.38, 0.15);
+
+    let mut zenith = night_zenith.lerp(day_zenith, day);
+    zenith = zenith.lerp(sunset_zenith, twilight * 0.60);
+    let mut horizon = night_horizon.lerp(day_horizon, day);
+    horizon = horizon.lerp(sunset_horizon, twilight * 0.75);
+
+    let warm = vec3(1.0, 0.56, 0.22);
+    let white = vec3(1.0, 0.96, 0.87);
+    let sun_tint = warm.lerp(white, day);
+    let mut sun_color = sun_tint * (0.16 + day * 0.92);
+    let light_dir = if sun_dir.y > -0.02 {
+        sun_dir
+    } else {
+        sun_color = vec3(0.075, 0.11, 0.21);
+        -sun_dir
+    };
+
+    let underwater = world.is_submerged(eye, world.params.sea_level);
+    let mut fog_color = horizon * 0.70 + sun_color * 0.03;
+    let mut sky_color = zenith * 0.80 + horizon * 0.09 + vec3(0.006, 0.008, 0.012);
+    let mut ground_color = vec3(0.050, 0.040, 0.028) * (0.30 + day * 0.75);
+    if underwater {
+        fog_color = vec3(0.015, 0.085, 0.105);
+        sky_color = vec3(0.02, 0.10, 0.12);
+        ground_color = vec3(0.01, 0.045, 0.055);
+    }
+
+    SkyInfo {
+        sun_dir,
+        light_dir,
+        sun_color,
+        sky_color,
+        ground_color,
+        fog_color,
+        zenith,
+        horizon,
+        night,
+        underwater,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game
+// ---------------------------------------------------------------------------
+
+struct Game {
+    world: World,
+    meshes: HashMap<IVec3, Vec<Mesh>>,
+    dirty: HashSet<IVec3>,
+    player: Player,
+    water_mesh: Mesh,
+    texture: Texture2D,
+    ui: ui::UiState,
+    menu_open: bool,
+    ignore_look: bool,
+    hit: Option<world::RayHit>,
+    action_cooldown: f32,
+    place_cooldown: f32,
+    elapsed: f32,
+    frame: u64,
+    toast: String,
+    toast_timer: f32,
+    spawn: Vec3,
+
+    screenshot: Option<String>,
+    screenshot_frame: u64,
+    force_menu_frame: Option<u64>,
+}
+
+impl Game {
+    fn new(
+        world: World,
+        meshes: HashMap<IVec3, Vec<Mesh>>,
+        spawn: Vec3,
+        texture: &Texture2D,
+    ) -> Self {
+        let mut safe = spawn;
+        for _ in 0..24 {
+            if world.is_solid_at(safe + vec3(0.0, 0.35, 0.0)) {
+                safe.y += 1.0;
+            } else {
+                break;
+            }
+        }
+        let mut player = Player::new(safe);
+        player.flying = false;
+        let water_mesh = mesher::build_water_mesh(&world, texture);
+
+        let screenshot = std::env::var("AETHERIA_SCREENSHOT").ok();
+        let screenshot_frame = std::env::var("AETHERIA_FRAMES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(40);
+        let force_menu_frame = if std::env::var("AETHERIA_MENU").is_ok() {
+            Some(14)
+        } else {
+            None
+        };
+        let screenshot_yaw = std::env::var("AETHERIA_YAW")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok());
+        let screenshot_pitch = std::env::var("AETHERIA_PITCH")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok());
+        if let Some(yaw) = screenshot_yaw {
+            player.yaw = yaw;
+        }
+        if let Some(pitch) = screenshot_pitch {
+            player.pitch = pitch.clamp(-1.5, 1.5);
+        }
+        // Debug/validation helper: AETHERIA_CAM="x,y,z,yaw,pitch" frees the
+        // camera so screenshots can be taken from any vantage point.
+        if let Ok(spec) = std::env::var("AETHERIA_CAM") {
+            let n: Vec<f32> = spec
+                .split(',')
+                .filter_map(|s| s.trim().parse().ok())
+                .collect();
+            if n.len() >= 5 {
+                player.pos = vec3(n[0], n[1], n[2]);
+                player.yaw = n[3];
+                player.pitch = n[4].clamp(-1.5, 1.5);
+                player.flying = true;
+            }
+        }
+
+        show_mouse(false);
+        set_cursor_grab(true);
+
+        Self {
+            world,
+            meshes,
+            dirty: HashSet::new(),
+            player,
+            water_mesh,
+            texture: texture.clone(),
+            ui: ui::UiState::new(),
+            menu_open: false,
+            ignore_look: true,
+            hit: None,
+            action_cooldown: 0.0,
+            place_cooldown: 0.0,
+            elapsed: 0.0,
+            frame: 0,
+            toast: String::new(),
+            toast_timer: 0.0,
+            spawn: safe,
+            screenshot,
+            screenshot_frame,
+            force_menu_frame,
+        }
+    }
+
+    fn set_menu(&mut self, open: bool) {
+        if self.menu_open == open {
+            return;
+        }
+        self.menu_open = open;
+        self.ignore_look = true;
+        self.hit = None;
+        show_mouse(open);
+        set_cursor_grab(!open);
+    }
+
+    fn notify(&mut self, text: impl Into<String>) {
+        self.toast = text.into();
+        self.toast_timer = 2.4;
+    }
+
+    fn frame(
+        &mut self,
+        dt: f32,
+        settings: &mut Settings,
+        inventory: &mut Inventory,
+        materials: &Materials,
+        texture: &Texture2D,
+    ) -> bool {
+        self.frame += 1;
+        // Explicit clear resets both colour and depth. Macroquad keeps the
+        // depth buffer between frames otherwise, which made the terrain fail
+        // its depth test after the first frame.
+        clear_background(Color::new(0.008, 0.013, 0.022, 1.0));
+        self.elapsed += dt;
+        self.action_cooldown = (self.action_cooldown - dt).max(0.0);
+        self.place_cooldown = (self.place_cooldown - dt).max(0.0);
+        self.toast_timer = (self.toast_timer - dt).max(0.0);
+
+        if let Some(f) = self.force_menu_frame {
+            if self.frame == f {
+                self.set_menu(true);
+            }
+        }
+
+        if !self.menu_open {
+            settings.time_hours =
+                (settings.time_hours + settings.time_speed * dt).rem_euclid(24.0);
+        }
+
+        if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::Escape) {
+            self.set_menu(!self.menu_open);
+        }
+        if is_key_pressed(KeyCode::F3) {
+            settings.show_debug = !settings.show_debug;
+        }
+
+        if self.menu_open {
+            self.hit = None;
+        } else {
+            self.update_play(dt, settings, inventory, texture);
+        }
+
+        self.stream_meshes(settings);
+
+        self.draw_scene(settings, materials);
+        self.draw_hud(settings, inventory);
+
+        let mut regen = false;
+        if self.menu_open {
+            regen = self.draw_menu(settings);
+        }
+
+        self.finish_frame();
+        regen
+    }
+
+    fn update_play(
+        &mut self,
+        dt: f32,
+        settings: &mut Settings,
+        inventory: &mut Inventory,
+        _texture: &Texture2D,
+    ) {
+        if !self.ignore_look {
+            let delta = mouse_delta_position();
+            if delta.length_squared() > 0.0 && delta.length() < 300.0 {
+                let invert = settings.invert_mouse;
+                self.player.look_at_yaw_pitch(
+                    delta.x,
+                    delta.y,
+                    settings.sensitivity,
+                    invert,
+                );
+            }
+        } else {
+            self.ignore_look = false;
+        }
+
+        let keys = [
+            KeyCode::Key1,
+            KeyCode::Key2,
+            KeyCode::Key3,
+            KeyCode::Key4,
+            KeyCode::Key5,
+            KeyCode::Key6,
+            KeyCode::Key7,
+            KeyCode::Key8,
+            KeyCode::Key9,
+            KeyCode::Key0,
+        ];
+        for (i, key) in keys.iter().enumerate() {
+            if is_key_pressed(*key) {
+                inventory.select(i);
+            }
+        }
+        let (_, wheel) = mouse_wheel();
+        if wheel.abs() > 0.05 {
+            inventory.cycle(if wheel > 0.0 { -1 } else { 1 });
+        }
+
+        if is_key_pressed(KeyCode::F) {
+            self.player.flying = !self.player.flying;
+            self.player.vel.y = 0.0;
+            self.notify(if self.player.flying {
+                "Vuelo activado"
+            } else {
+                "Vuelo desactivado"
+            });
+        }
+
+        let yaw = self.player.yaw;
+        let forward = vec3(yaw.sin(), 0.0, -yaw.cos());
+        let right = vec3(yaw.cos(), 0.0, yaw.sin());
+        let mut wish = Vec3::ZERO;
+        if is_key_down(KeyCode::W) {
+            wish += forward;
+        }
+        if is_key_down(KeyCode::S) {
+            wish -= forward;
+        }
+        if is_key_down(KeyCode::D) {
+            wish += right;
+        }
+        if is_key_down(KeyCode::A) {
+            wish -= right;
+        }
+        if wish.length_squared() > 1.0 {
+            wish = wish.normalize();
+        }
+
+        let jump = is_key_down(KeyCode::Space);
+        let descend = is_key_down(KeyCode::LeftControl) || is_key_down(KeyCode::C);
+        let sprint = is_key_down(KeyCode::LeftShift) && !self.player.flying;
+
+        self.player.update(
+            &self.world,
+            dt,
+            wish,
+            jump,
+            descend,
+            sprint,
+            settings.gravity,
+            self.world.params.sea_level,
+        );
+
+        if self.player.pos.y < 0.4 {
+            self.reset_player();
+        }
+
+        let eye = self.player.eye();
+        let dir = self.player.look_dir();
+        self.hit = self.world.raycast(eye, dir, 8.5);
+
+        let left = is_mouse_button_down(MouseButton::Left);
+        if left && self.action_cooldown <= 0.0 {
+            if let Some(hit) = self.hit {
+                let radius = settings.brush;
+                let center = hit.point + dir * (radius * 0.12);
+                let mined = self
+                    .world
+                    .dominant_substance(center, radius.min(2.4));
+                let (min, max) = self.world.edit_sphere(center, radius, false, mined);
+                self.mark_dirty(min, max);
+                if mined.is_solid() {
+                    let amount = (radius * 1.15).round().clamp(1.0, 8.0) as u32;
+                    inventory.add(mined, amount);
+                }
+                self.action_cooldown = 0.16;
+                self.hit = None;
+            }
+        }
+
+        let right_click = is_mouse_button_down(MouseButton::Right);
+        if right_click && self.place_cooldown <= 0.0 {
+            if let Some(hit) = self.hit {
+                let stack = inventory.selected_stack();
+                if stack.count > 0 {
+                    let radius = settings.brush;
+                    let center =
+                        hit.point + hit.normal * (radius * 0.70 + 0.22);
+                    let (min, max) = self.world.edit_sphere(center, radius, true, stack.substance);
+                    self.mark_dirty(min, max);
+                    inventory.consume_selected();
+                    self.notify(format!("Colocando {}", stack.substance.name()));
+                    self.place_cooldown = 0.20;
+                    self.hit = None;
+                } else {
+                    self.notify("Ese espacio del inventario esta vacio");
+                    self.place_cooldown = 0.35;
+                }
+            }
+        }
+    }
+
+    fn reset_player(&mut self) {
+        let mut p = self.world.find_spawn();
+        for _ in 0..24 {
+            if self.world.is_solid_at(p + vec3(0.0, 0.35, 0.0)) {
+                p.y += 1.0;
+            } else {
+                break;
+            }
+        }
+        self.spawn = p;
+        self.player.pos = p;
+        self.player.vel = Vec3::ZERO;
+        self.player.flying = false;
+        self.notify("Jugador reubicado en la superficie");
+    }
+
+    fn mark_dirty(&mut self, min: Vec3, max: Vec3) {
+        let c0 = (min / CHUNK_SIZE as f32).floor().as_ivec3() - ivec3(1, 1, 1);
+        let c1 = (max / CHUNK_SIZE as f32).floor().as_ivec3() + ivec3(1, 1, 1);
+        for y in c0.y.max(0)..=c1.y.min(CHUNKS_Y - 1) {
+            for x in c0.x.max(0)..=c1.x.min(CHUNKS_X - 1) {
+                for z in c0.z.max(0)..=c1.z.min(CHUNKS_Z - 1) {
+                    self.dirty.insert(ivec3(x, y, z));
+                }
+            }
+        }
+    }
+
+    fn stream_meshes(&mut self, settings: &mut Settings) {
+        let center = (self.player.pos / CHUNK_SIZE as f32).floor().as_ivec3();
+        let radius_m = settings.render_distance as f32 * CHUNK_SIZE as f32 + 22.0;
+        let radius2 = radius_m * radius_m;
+
+        let mut jobs: Vec<(f32, IVec3)> = Vec::new();
+        let mut seen: HashSet<IVec3> = HashSet::new();
+
+        for &c in self.dirty.iter() {
+            if c.x < 0 || c.y < 0 || c.z < 0 || c.x >= CHUNKS_X || c.y >= CHUNKS_Y || c.z >= CHUNKS_Z {
+                continue;
+            }
+            let cc = c.as_vec3() * CHUNK_SIZE as f32
+                + vec3(CHUNK_SIZE as f32 * 0.5, CHUNK_SIZE as f32 * 0.5, CHUNK_SIZE as f32 * 0.5);
+            let d = cc.distance(self.player.pos);
+            if d * d <= radius2 && seen.insert(c) {
+                jobs.push((d, c));
+            }
+        }
+
+        for cy in 0..CHUNKS_Y {
+            for cx in 0..CHUNKS_X {
+                for cz in 0..CHUNKS_Z {
+                    let c = ivec3(cx, cy, cz);
+                    if self.meshes.contains_key(&c) || !seen.insert(c) {
+                        continue;
+                    }
+                    let cc = c.as_vec3() * CHUNK_SIZE as f32
+                        + vec3(
+                            CHUNK_SIZE as f32 * 0.5,
+                            CHUNK_SIZE as f32 * 0.5,
+                            CHUNK_SIZE as f32 * 0.5,
+                        );
+                    let d = cc.distance(self.player.pos);
+                    if d * d <= radius2 {
+                        jobs.push((d, c));
+                    }
+                }
+            }
+        }
+
+        jobs.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let budget = 3;
+        for (_, c) in jobs.into_iter().take(budget) {
+            let mesh = mesher::build_chunk_mesh(&self.world, c, &self.texture);
+            self.meshes.insert(c, mesh);
+            self.dirty.remove(&c);
+        }
+
+        let unload_m = radius_m + 64.0;
+        let unload2 = unload_m * unload_m;
+        let pp = self.player.pos;
+        self.meshes.retain(|c, _| {
+            let cc = c.as_vec3() * CHUNK_SIZE as f32
+                + vec3(
+                    CHUNK_SIZE as f32 * 0.5,
+                    CHUNK_SIZE as f32 * 0.5,
+                    CHUNK_SIZE as f32 * 0.5,
+                );
+            cc.distance_squared(pp) <= unload2 || *c == center
+        });
+
+        let _ = center;
+    }
+
+    fn draw_scene(&self, settings: &Settings, materials: &Materials) {
+        let eye = self.player.eye();
+        let sky = sky_info(settings, &self.world, eye);
+        let sw = screen_width();
+        let sh = screen_height();
+
+        let forward = self.player.look_dir();
+        let right = forward.cross(vec3(0.0, 1.0, 0.0)).normalize_or_zero();
+        let right = if right.length_squared() < 0.1 {
+            vec3(1.0, 0.0, 0.0)
+        } else {
+            right
+        };
+        let up = right.cross(forward).normalize_or_zero();
+        let fov = (72.0f32 + if self.player.sprinting { 6.0 } else { 0.0 }).to_radians();
+
+        // ---- Sky ------------------------------------------------------
+        gl_use_material(&materials.sky);
+        materials.sky.set_uniform("u_forward", forward);
+        materials.sky.set_uniform("u_right", right);
+        materials.sky.set_uniform("u_up", up);
+        materials.sky.set_uniform("u_tan_half_fov", (fov * 0.5).tan());
+        materials.sky.set_uniform("u_aspect", sw / sh.max(1.0));
+        materials.sky.set_uniform("u_zenith", sky.zenith);
+        materials.sky.set_uniform("u_horizon", sky.horizon);
+        materials.sky.set_uniform("u_sun_color", sky.sun_color);
+        materials.sky.set_uniform("u_sun_dir", sky.sun_dir);
+        materials.sky.set_uniform("u_time", self.elapsed);
+        materials.sky.set_uniform("u_night", sky.night);
+        materials
+            .sky
+            .set_uniform("u_underwater", if sky.underwater { 1.0f32 } else { 0.0f32 });
+        draw_rectangle(0.0, 0.0, sw, sh, WHITE);
+        gl_use_default_material();
+
+        // ---- 3D world -------------------------------------------------
+        let camera = Camera3D {
+            position: eye,
+            target: eye + forward,
+            up: vec3(0.0, 1.0, 0.0),
+            fovy: fov,
+            aspect: None,
+            projection: Projection::Perspective,
+            render_target: None,
+            viewport: None,
+            z_near: 0.05,
+            z_far: 640.0,
+        };
+        set_camera(&camera);
+
+        gl_use_material(&materials.terrain);
+        materials.terrain.set_uniform("u_camera_pos", eye);
+        materials.terrain.set_uniform("u_sun_dir", sky.light_dir);
+        materials.terrain.set_uniform("u_sun_color", sky.sun_color);
+        materials.terrain.set_uniform("u_sky_color", sky.sky_color);
+        materials.terrain.set_uniform("u_ground_color", sky.ground_color);
+        materials.terrain.set_uniform("u_fog_color", sky.fog_color);
+        materials.terrain.set_uniform(
+            "u_fog_density",
+            settings.fog * if sky.underwater { 2.4 } else { 1.0 },
+        );
+        materials
+            .terrain
+            .set_uniform("u_water_level", self.world.params.sea_level);
+        materials
+            .terrain
+            .set_uniform("u_underwater", if sky.underwater { 1.0f32 } else { 0.0f32 });
+        materials.terrain.set_uniform("u_exposure", settings.exposure);
+        materials.terrain.set_uniform("u_time", self.elapsed);
+
+        let radius_m = settings.render_distance as f32 * CHUNK_SIZE as f32 + 30.0;
+        let radius2 = radius_m * radius_m;
+        for (coord, parts) in &self.meshes {
+            let center = coord.as_vec3() * CHUNK_SIZE as f32
+                + vec3(
+                    CHUNK_SIZE as f32 * 0.5,
+                    CHUNK_SIZE as f32 * 0.5,
+                    CHUNK_SIZE as f32 * 0.5,
+                );
+            let v = center - eye;
+            let d2 = v.length_squared();
+            if d2 > radius2 {
+                continue;
+            }
+            if v.dot(forward) < -34.0 && d2 > 48.0 * 48.0 {
+                continue;
+            }
+            for mesh in parts {
+                draw_mesh(mesh);
+            }
+        }
+
+        // ---- Water ----------------------------------------------------
+        if std::env::var("AETHERIA_NOWATER").is_err() {
+            gl_use_material(&materials.water);
+            materials.water.set_uniform("u_camera_pos", eye);
+            materials.water.set_uniform("u_sun_dir", sky.light_dir);
+            materials.water.set_uniform("u_sun_color", sky.sun_color);
+            materials.water.set_uniform("u_sky_color", sky.sky_color);
+            materials.water.set_uniform("u_fog_color", sky.fog_color);
+            materials.water.set_uniform(
+                "u_fog_density",
+                settings.fog * if sky.underwater { 2.4 } else { 1.0 },
+            );
+            materials
+                .water
+                .set_uniform("u_underwater", if sky.underwater { 1.0f32 } else { 0.0f32 });
+            materials.water.set_uniform("u_exposure", settings.exposure);
+            materials.water.set_uniform("u_time", self.elapsed);
+            draw_mesh(&self.water_mesh);
+        }
+
+        // ---- Selection ring ------------------------------------------
+        gl_use_default_material();
+        if let Some(hit) = self.hit {
+            let n = hit.normal;
+            let tangent = if n.y.abs() < 0.92 {
+                n.cross(vec3(0.0, 1.0, 0.0)).normalize_or_zero()
+            } else {
+                n.cross(vec3(1.0, 0.0, 0.0)).normalize_or_zero()
+            };
+            if tangent.length_squared() > 0.1 {
+                let bitangent = n.cross(tangent).normalize_or_zero();
+                let r = settings.brush;
+                let center = hit.point + n * 0.035;
+                let segments = 40;
+                let col = Color::new(0.98, 0.80, 0.38, 0.8);
+                let mut prev = center + tangent * r;
+                for i in 1..=segments {
+                    let a = i as f32 / segments as f32 * std::f32::consts::TAU;
+                    let p = center + tangent * (a.cos() * r) + bitangent * (a.sin() * r);
+                    draw_line_3d(prev, p, col);
+                    prev = p;
+                }
+            }
+        }
+
+        set_default_camera();
+
+        // Underwater colour wash (the shaders already fog the geometry).
+        if sky.underwater {
+            draw_rectangle(
+                0.0,
+                0.0,
+                sw,
+                sh,
+                Color::new(0.03, 0.18, 0.22, 0.10),
+            );
+        }
+    }
+
+    fn draw_hud(&self, settings: &Settings, inventory: &Inventory) {
+        let sw = screen_width();
+        let sh = screen_height();
+
+        // Crosshair.
+        if !self.menu_open {
+            let cx = sw * 0.5;
+            let cy = sh * 0.5;
+            let col = Color::new(0.96, 0.94, 0.86, 0.85);
+            draw_circle(cx, cy, 1.8, col);
+            draw_line(cx - 9.0, cy, cx - 3.0, cy, 1.4, col);
+            draw_line(cx + 3.0, cy, cx + 9.0, cy, 1.4, col);
+            draw_line(cx, cy - 9.0, cx, cy - 3.0, 1.4, col);
+            draw_line(cx, cy + 3.0, cx, cy + 9.0, 1.4, col);
+        }
+
+        // Top-left title / status.
+        ui::shadow_text("AETHERIA", 22.0, 40.0, 28.0, Color::new(0.95, 0.90, 0.76, 0.95));
+        let status = format!(
+            "Semilla {}   |   {}   |   {} FPS",
+            settings.seed,
+            ui::time_string(settings.time_hours),
+            get_fps()
+        );
+        ui::shadow_text(&status, 22.0, 62.0, 15.0, Color::new(0.70, 0.77, 0.76, 0.95));
+
+        if settings.show_debug {
+            let eye = self.player.eye();
+            let mut lines = vec![
+                format!("XYZ  {:.1}  {:.1}  {:.1}", eye.x, eye.y, eye.z),
+                format!(
+                    "Chunks {}   Dirty {}   Altura terreno {:.1}",
+                    self.meshes.len(),
+                    self.dirty.len(),
+                    self.world.surface_height(self.player.pos.x, self.player.pos.z)
+                ),
+                format!(
+                    "Fisica  {}   Agua {}   Vuelo {}",
+                    if self.player.on_ground { "suelo" } else { "aire" },
+                    if self.player.in_water { "si" } else { "no" },
+                    if self.player.flying { "si" } else { "no" }
+                ),
+                format!(
+                    "Mar {:.0}   Pincel {:.1} m   Distancia {}",
+                    self.world.params.sea_level, settings.brush, settings.render_distance
+                ),
+            ];
+            if let Some(hit) = self.hit {
+                lines.push(format!(
+                    "Objetivo {} a {:.1} m",
+                    hit.substance.name(),
+                    hit.distance
+                ));
+            }
+            for (i, line) in lines.iter().enumerate() {
+                ui::shadow_text(
+                    line,
+                    22.0,
+                    88.0 + i as f32 * 19.0,
+                    14.0,
+                    Color::new(0.64, 0.74, 0.72, 0.9),
+                );
+            }
+        }
+
+        // Top-right hint.
+        ui::right_text(
+            "TAB / ESC  menu del mundo",
+            sw - 22.0,
+            38.0,
+            15.0,
+            Color::new(0.82, 0.82, 0.76, 0.85),
+        );
+        ui::right_text(
+            "CLIC IZQ excavar   |   CLIC DER colocar   |   F volar",
+            sw - 22.0,
+            60.0,
+            14.0,
+            Color::new(0.62, 0.70, 0.69, 0.85),
+        );
+
+        // Hotbar.
+        let slot = 52.0;
+        let gap = 6.0;
+        let total = 10.0 * slot + 9.0 * gap;
+        let x0 = (sw - total) * 0.5;
+        let y0 = sh - 78.0;
+        draw_rectangle(
+            x0 - 10.0,
+            y0 - 10.0,
+            total + 20.0,
+            slot + 20.0,
+            Color::new(0.025, 0.035, 0.042, 0.72),
+        );
+        draw_rectangle_lines(
+            x0 - 10.0,
+            y0 - 10.0,
+            total + 20.0,
+            slot + 20.0,
+            1.0,
+            Color::new(0.55, 0.52, 0.38, 0.45),
+        );
+
+        for (i, stack) in inventory.slots.iter().enumerate() {
+            let x = x0 + i as f32 * (slot + gap);
+            let selected = i == inventory.selected;
+            draw_rectangle(
+                x,
+                y0,
+                slot,
+                slot,
+                if selected {
+                    Color::new(0.16, 0.15, 0.12, 0.95)
+                } else {
+                    Color::new(0.07, 0.085, 0.10, 0.9)
+                },
+            );
+            draw_rectangle_lines(
+                x,
+                y0,
+                slot,
+                slot,
+                if selected { 2.2 } else { 1.0 },
+                if selected {
+                    Color::new(0.98, 0.80, 0.40, 1.0)
+                } else {
+                    Color::new(0.40, 0.44, 0.44, 0.65)
+                },
+            );
+
+            let label = Inventory::slot_label(i);
+            draw_text(
+                label,
+                x + 5.0,
+                y0 + 14.0,
+                13.0,
+                if i == 9 {
+                    Color::new(0.98, 0.80, 0.40, 0.95)
+                } else {
+                    Color::new(0.58, 0.63, 0.62, 0.9)
+                },
+            );
+
+            let cx = x + slot * 0.5;
+            let cy = y0 + slot * 0.5 + 2.0;
+            let base = stack.substance.ui_color();
+            let light = Color::new(
+                (base.r + 0.18).min(1.0),
+                (base.g + 0.18).min(1.0),
+                (base.b + 0.16).min(1.0),
+                1.0,
+            );
+            let dark = Color::new(base.r * 0.55, base.g * 0.55, base.b * 0.55, 1.0);
+            draw_circle(cx, cy, 14.0, dark);
+            draw_circle(cx - 2.5, cy - 2.5, 11.5, base);
+            draw_circle(cx - 5.0, cy - 5.0, 5.0, light);
+            if stack.substance == Substance::Crystal {
+                draw_circle(cx + 4.0, cy + 4.0, 3.0, Color::new(0.75, 0.98, 1.0, 0.85));
+            }
+
+            if stack.count > 0 {
+                let txt = if stack.count > 999 {
+                    "999+".to_owned()
+                } else {
+                    stack.count.to_string()
+                };
+                let dims = measure_text(&txt, None, 13, 1.0);
+                draw_text(
+                    &txt,
+                    x + slot - dims.width - 4.0,
+                    y0 + slot - 4.0,
+                    13.0,
+                    Color::new(0.98, 0.96, 0.88, 0.96),
+                );
+            } else {
+                draw_text(
+                    "0",
+                    x + slot - 11.0,
+                    y0 + slot - 4.0,
+                    13.0,
+                    Color::new(0.62, 0.30, 0.25, 0.9),
+                );
+            }
+        }
+
+        let selected = inventory.selected_stack();
+        let name = format!(
+            "{}   -   pincel {:.1} m   -   {}",
+            selected.substance.name(),
+            settings.brush,
+            if self.player.flying { "volando" } else { "caminando" }
+        );
+        let dims = measure_text(&name, None, 16, 1.0);
+        draw_text(
+            &name,
+            (sw - dims.width) * 0.5,
+            y0 - 20.0,
+            16.0,
+            Color::new(0.92, 0.90, 0.82, 0.95),
+        );
+
+        // Toast.
+        if self.toast_timer > 0.0 && !self.menu_open {
+            let alpha = (self.toast_timer * 2.0).min(1.0);
+            let dims = measure_text(&self.toast, None, 16, 1.0);
+            let tx = (sw - dims.width) * 0.5;
+            let ty = y0 - 46.0;
+            draw_rectangle(
+                tx - 12.0,
+                ty - 19.0,
+                dims.width + 24.0,
+                27.0,
+                Color::new(0.02, 0.03, 0.04, 0.55 * alpha),
+            );
+            draw_text(
+                &self.toast,
+                tx,
+                ty,
+                16.0,
+                Color::new(0.96, 0.88, 0.64, alpha),
+            );
+        }
+
+        // Controls hint (bottom-left).
+        ui::shadow_text(
+            "WASD mover  |  ESPACIO saltar  |  1-9 y 0 inventario",
+            20.0,
+            sh - 20.0,
+            13.0,
+            Color::new(0.55, 0.63, 0.62, 0.75),
+        );
+    }
+
+    fn draw_menu(&mut self, settings: &mut Settings) -> bool {
+        let sw = screen_width();
+        let sh = screen_height();
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.008, 0.012, 0.018, 0.72));
+
+        let panel_w = 940.0f32.min(sw - 40.0);
+        let panel_h = 690.0f32.min(sh - 24.0);
+        let px = (sw - panel_w) * 0.5;
+        let py = (sh - panel_h) * 0.5;
+        ui::panel(Rect::new(px, py, panel_w, panel_h));
+
+        ui::text_at(
+            "CONTROL DEL MUNDO",
+            px + 40.0,
+            py + 48.0,
+            34.0,
+            Color::new(0.96, 0.90, 0.76, 1.0),
+        );
+        ui::text_at(
+            "Esculpe el planeta. Los cambios de terreno se hornean al aplicar.",
+            px + 41.0,
+            py + 74.0,
+            15.0,
+            ui::TEXT_DIM,
+        );
+        ui::right_text(
+            &format!("Semilla actual del mundo: {}", self.world.params.seed),
+            px + panel_w - 40.0,
+            py + 48.0,
+            14.0,
+            Color::new(0.55, 0.62, 0.60, 0.9),
+        );
+
+        let col_w = (panel_w - 120.0) * 0.5;
+        let left_x = px + 40.0;
+        let right_x = px + 40.0 + col_w + 40.0;
+
+        ui::text_at("TERRENO", left_x, py + 112.0, 18.0, ui::ACCENT);
+        ui::text_at("EXPERIENCIA", right_x, py + 112.0, 18.0, ui::ACCENT);
+
+        // Seed row.
+        let mut sy = py + 130.0;
+        ui::text_at("SEMILLA", left_x, sy + 10.0, 16.0, ui::TEXT_DIM);
+        ui::right_text(
+            &settings.seed.to_string(),
+            left_x + col_w - 210.0,
+            sy + 12.0,
+            20.0,
+            ui::ACCENT,
+        );
+        if self
+            .ui
+            .button(Rect::new(left_x + col_w - 196.0, sy - 10.0, 52.0, 30.0), "-", false)
+        {
+            settings.seed = settings.seed.wrapping_sub(1);
+        }
+        if self
+            .ui
+            .button(Rect::new(left_x + col_w - 136.0, sy - 10.0, 52.0, 30.0), "+", false)
+        {
+            settings.seed = settings.seed.wrapping_add(1);
+        }
+        if self.ui.button(
+            Rect::new(left_x + col_w - 76.0, sy - 10.0, 76.0, 30.0),
+            "AZAR",
+            false,
+        ) {
+            settings.seed = random_seed();
+        }
+
+        sy += 62.0;
+        self.ui.slider(
+            "hora",
+            left_x,
+            sy,
+            col_w,
+            "HORA DEL DIA",
+            &mut settings.time_hours,
+            0.0,
+            24.0,
+            1,
+        );
+        sy += 62.0;
+        self.ui.slider(
+            "velocidad",
+            left_x,
+            sy,
+            col_w,
+            "VELOCIDAD DEL TIEMPO (h/s)",
+            &mut settings.time_speed,
+            0.0,
+            0.20,
+            3,
+        );
+        sy += 62.0;
+        self.ui.slider(
+            "mar",
+            left_x,
+            sy,
+            col_w,
+            "NIVEL DEL MAR",
+            &mut settings.sea_level,
+            18.0,
+            45.0,
+            1,
+        );
+        sy += 62.0;
+        self.ui.slider(
+            "amplitud",
+            left_x,
+            sy,
+            col_w,
+            "AMPLITUD DEL RELIEVE",
+            &mut settings.amplitude,
+            0.35,
+            2.0,
+            2,
+        );
+        sy += 62.0;
+        self.ui.slider(
+            "cuevas",
+            left_x,
+            sy,
+            col_w,
+            "CUEVAS Y CAVERNAS",
+            &mut settings.caves,
+            0.0,
+            2.0,
+            2,
+        );
+
+        // Quick time buttons.
+        let qy = py + 512.0;
+        let bw = (col_w - 3.0 * 8.0) / 4.0;
+        if self.ui.button(Rect::new(left_x, qy, bw, 30.0), "AMANECER", false) {
+            settings.time_hours = 6.2;
+        }
+        if self.ui.button(Rect::new(left_x + (bw + 8.0), qy, bw, 30.0), "MEDIODIA", false) {
+            settings.time_hours = 12.0;
+        }
+        if self.ui.button(Rect::new(left_x + (bw + 8.0) * 2.0, qy, bw, 30.0), "OCASO", false) {
+            settings.time_hours = 18.2;
+        }
+        if self.ui.button(Rect::new(left_x + (bw + 8.0) * 3.0, qy, bw, 30.0), "NOCHE", false) {
+            settings.time_hours = 0.0;
+        }
+
+        // Right column.
+        let mut ry = py + 130.0;
+        let mut rd = settings.render_distance as f32;
+        if self.ui.slider(
+            "distancia",
+            right_x,
+            ry,
+            col_w,
+            "DISTANCIA DE DIBUJADO",
+            &mut rd,
+            2.0,
+            9.0,
+            1,
+        ) {
+            settings.render_distance = rd.round() as i32;
+        }
+        ry += 62.0;
+        self.ui.slider(
+            "niebla",
+            right_x,
+            ry,
+            col_w,
+            "DENSIDAD DE NIEBLA",
+            &mut settings.fog,
+            0.001,
+            0.030,
+            3,
+        );
+        ry += 62.0;
+        self.ui.slider(
+            "exposicion",
+            right_x,
+            ry,
+            col_w,
+            "EXPOSICION / BRILLO",
+            &mut settings.exposure,
+            0.55,
+            1.9,
+            2,
+        );
+        ry += 62.0;
+        self.ui.slider(
+            "gravedad",
+            right_x,
+            ry,
+            col_w,
+            "GRAVEDAD",
+            &mut settings.gravity,
+            7.0,
+            32.0,
+            1,
+        );
+        ry += 62.0;
+        self.ui.slider(
+            "pincel",
+            right_x,
+            ry,
+            col_w,
+            "RADIO DEL PINCEL (m)",
+            &mut settings.brush,
+            0.6,
+            4.0,
+            1,
+        );
+        ry += 62.0;
+        self.ui.slider(
+            "sensibilidad",
+            right_x,
+            ry,
+            col_w,
+            "SENSIBILIDAD DEL RATON",
+            &mut settings.sensitivity,
+            0.0008,
+            0.0055,
+            4,
+        );
+
+        let ty = py + 508.0;
+        let mut flying = self.player.flying;
+        if self.ui.toggle(Rect::new(right_x, ty, 180.0, 32.0), "MODO VUELO", &mut flying) {
+            self.player.flying = flying;
+            self.player.vel.y = 0.0;
+        }
+        self.ui.toggle(
+            Rect::new(right_x + 200.0, ty, col_w - 200.0, 32.0),
+            "INVERTIR RATON",
+            &mut settings.invert_mouse,
+        );
+
+        if settings.pending_world_changes(&self.world) {
+            ui::text_at(
+                "CAMBIOS DE TERRENO SIN APLICAR",
+                right_x,
+                ty + 52.0,
+                14.0,
+                Color::new(0.95, 0.70, 0.35, 1.0),
+            );
+        }
+
+        // Footer.
+        let apply = Rect::new(left_x, py + 612.0, 340.0, 46.0);
+        let respawn = Rect::new(left_x + 356.0, py + 612.0, 240.0, 46.0);
+        let close = Rect::new(left_x + 612.0, py + 612.0, 200.0, 46.0);
+        if self.ui.button(apply, "APLICAR Y REGENERAR", true) {
+            self.set_menu(false);
+            show_mouse(false);
+            set_cursor_grab(true);
+            return true;
+        }
+        if self.ui.button(respawn, "VOLVER A LA SUPERFICIE", false) {
+            self.reset_player();
+            self.set_menu(false);
+            return false;
+        }
+        if self.ui.button(close, "CERRAR (TAB)", false) {
+            self.set_menu(false);
+            return false;
+        }
+
+        ui::text_at(
+            "TAB / ESC vuelve al juego. Arrastra los deslizadores para cambiar el mundo.",
+            left_x,
+            py + panel_h - 14.0,
+            13.0,
+            Color::new(0.48, 0.55, 0.54, 0.9),
+        );
+
+        false
+    }
+
+    fn finish_frame(&mut self) {
+        if let Some(path) = &self.screenshot {
+            if self.frame >= self.screenshot_frame {
+                let img = get_screen_data();
+                img.export_png(path);
+                println!("screenshot written to {}", path);
+                std::process::exit(0);
+            }
+        }
+    }
+}
+
+fn random_seed() -> u32 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0x1234_5678);
+    (now ^ (now >> 17) ^ 0xA5A5_5A5A) as u32
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+#[macroquad::main(window_conf)]
+async fn main() {
+    // Terrain chunks are indexed meshes with tens of thousands of vertices,
+    // well past macroquad's default 10k/5k draw-call budget. Raise it once so
+    // nothing gets silently clamped (which used to tear holes in the terrain).
+    macroquad::window::gl_set_drawcall_buffer_capacity(65_000, 700_000);
+
+    let texture = Texture2D::from_image(&Image::gen_image_color(1, 1, WHITE));
+    let materials = load_materials();
+    let mut settings = Settings::default();
+    if let Ok(v) = std::env::var("AETHERIA_DIST") {
+        if let Ok(n) = v.parse::<i32>() {
+            settings.render_distance = n.clamp(2, 10);
+        }
+    }
+    if let Ok(v) = std::env::var("AETHERIA_TIME") {
+        if let Ok(n) = v.parse::<f32>() {
+            settings.time_hours = n.rem_euclid(24.0);
+            settings.time_speed = 0.0;
+        }
+    }
+    let mut inventory = Inventory::new();
+
+    let mut loading = Some(Loading::start(
+        settings.world_params(),
+        settings.render_distance,
+        "FORJANDO UN MUNDO CONTINUO",
+    ));
+    let mut game: Option<Game> = None;
+
+    loop {
+        if let Some(load) = loading.as_mut() {
+            let ready = load.update(&texture, 9);
+            load.draw();
+            if ready {
+                let (world, meshes, spawn) = loading.take().unwrap().into_parts();
+                game = Some(Game::new(world, meshes, spawn, &texture));
+            }
+            next_frame().await;
+            continue;
+        }
+
+        if let Some(g) = game.as_mut() {
+            let dt = get_frame_time().clamp(0.0, 0.08);
+            let regen = g.frame(dt, &mut settings, &mut inventory, &materials, &texture);
+            if regen {
+                show_mouse(false);
+                set_cursor_grab(true);
+                loading = Some(Loading::start(
+                    settings.world_params(),
+                    settings.render_distance,
+                    "REGENERANDO EL MUNDO",
+                ));
+                game = None;
+            }
+        }
+
+        next_frame().await;
+    }
+}

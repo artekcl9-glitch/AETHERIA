@@ -1,0 +1,123 @@
+#version 100
+precision highp float;
+
+varying vec3 v_world;
+varying vec3 v_normal;
+varying vec4 v_color;
+varying float v_mat;
+varying float v_dist;
+
+uniform vec3 u_camera_pos;
+uniform vec3 u_sun_dir;
+uniform vec3 u_sun_color;
+uniform vec3 u_sky_color;
+uniform vec3 u_ground_color;
+uniform vec3 u_fog_color;
+uniform float u_fog_density;
+uniform float u_water_level;
+uniform float u_underwater;
+uniform float u_exposure;
+uniform float u_time;
+
+float hash13(vec3 p) {
+    p = fract(p * 0.1031);
+    p += dot(p, p.yzx + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+float vnoise(vec3 p) {
+    vec3 i = floor(p);
+    vec3 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float n000 = hash13(i);
+    float n100 = hash13(i + vec3(1.0, 0.0, 0.0));
+    float n010 = hash13(i + vec3(0.0, 1.0, 0.0));
+    float n110 = hash13(i + vec3(1.0, 1.0, 0.0));
+    float n001 = hash13(i + vec3(0.0, 0.0, 1.0));
+    float n101 = hash13(i + vec3(1.0, 0.0, 1.0));
+    float n011 = hash13(i + vec3(0.0, 1.0, 1.0));
+    float n111 = hash13(i + vec3(1.0, 1.0, 1.0));
+    float nx00 = mix(n000, n100, f.x);
+    float nx10 = mix(n010, n110, f.x);
+    float nx01 = mix(n001, n101, f.x);
+    float nx11 = mix(n011, n111, f.x);
+    return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
+}
+
+void main() {
+    vec3 N = normalize(v_normal);
+    vec3 V = normalize(u_camera_pos - v_world);
+    vec3 L = normalize(u_sun_dir);
+    float mat = floor(v_mat + 0.5);
+
+    vec3 albedo = v_color.rgb;
+
+    // Fine procedural grain keeps interpolated surfaces from looking plastic.
+    float grain = vnoise(v_world * 0.9) - 0.5;
+    float fine = vnoise(v_world * 4.7 + 17.0) - 0.5;
+    float micro = vnoise(v_world * 14.0 + 3.0) - 0.5;
+    albedo *= 1.0 + grain * 0.28 + fine * 0.12 + micro * 0.05;
+
+    if (mat > 5.5 && mat < 6.5) {
+        // clay: subtle horizontal bands
+        albedo *= 1.0 + sin(v_world.y * 4.0 + grain * 3.0) * 0.04;
+    }
+    if (mat > 2.5 && mat < 3.5) {
+        // stone strata
+        float strata = sin(v_world.y * 2.2 + vnoise(v_world * 0.35) * 5.0);
+        albedo *= 1.0 + strata * 0.045;
+    }
+    if (mat > 7.5 && mat < 8.5) {
+        // leaves: add a little transmitted green light
+        albedo *= 0.9 + 0.18 * max(N.y, 0.0);
+    }
+
+    float ndl = max(dot(N, L), 0.0);
+    float wrap = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
+    vec3 hemi = mix(u_ground_color, u_sky_color, N.y * 0.5 + 0.5);
+    float ao = mix(0.42, 1.0, v_color.a);
+    vec3 ambient = hemi * (0.30 + 0.14 * max(N.y, 0.0)) * ao;
+    vec3 direct = u_sun_color * ndl * (0.85 + 0.15 * wrap) * mix(0.62, 1.0, ao);
+
+    float spec_power = 38.0;
+    float spec_amount = 0.025;
+    if (mat > 4.5 && mat < 5.5) {
+        spec_power = 120.0;
+        spec_amount = 0.16;
+    } else if (mat > 8.5 && mat < 9.5) {
+        spec_power = 180.0;
+        spec_amount = 0.35;
+    } else if (mat > 9.5) {
+        spec_power = 220.0;
+        spec_amount = 0.55;
+    } else if (mat > 6.5 && mat < 7.5) {
+        spec_power = 24.0;
+        spec_amount = 0.018;
+    }
+    vec3 H = normalize(L + V);
+    vec3 specular = u_sun_color * pow(max(dot(N, H), 0.0), spec_power) * spec_amount * ndl;
+
+    vec3 emission = vec3(0.0);
+    if (mat > 8.5 && mat < 9.5) {
+        float pulse = 0.55 + 0.45 * sin(u_time * 1.7 + v_world.y * 2.3 + v_world.x * 0.7);
+        emission = vec3(0.06, 0.35, 0.44) * (0.45 + 0.75 * pulse);
+    }
+
+    vec3 color = albedo * (ambient + direct) + specular + emission;
+
+    // Height fog / aerial perspective.
+    float fog = 1.0 - exp(-pow(v_dist * u_fog_density, 2.0));
+    fog = clamp(fog, 0.0, 0.965);
+    if (u_underwater > 0.5) {
+        float uw = 1.0 - exp(-max(v_dist - 1.0, 0.0) * 0.085);
+        fog = clamp(max(fog, uw), 0.0, 0.94);
+        color = mix(color, color * vec3(0.55, 0.9, 0.95), 0.35);
+    }
+    color = mix(color, u_fog_color, fog);
+
+    color *= u_exposure;
+    color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+    color = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));
+
+    gl_FragColor = vec4(color, 1.0);
+}

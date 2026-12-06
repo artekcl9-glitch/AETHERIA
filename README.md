@@ -1,1 +1,114 @@
 # AETHERIA
+
+Un videojuego de exploración, excavación y construcción en **Rust**, inspirado en la libertad de Minecraft pero con **terreno continuo y suave**: nada de cubos. El mundo es un campo de densidad que se modela con *marching tetrahedra*, así que las colinas, acantilados, cuevas, playas y árboles son superficies orgánicas.
+
+Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio binario** (no hace falta descargar texturas ni assets): cielo procedural con nubes, sol, luna y estrellas; terreno con iluminación, niebla atmosférica y grano procedural; agua animada con reflexión y espuma.
+
+![Vista del mundo](docs/mundo-dia.png)
+
+## Características
+
+- Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
+- Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
+- **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
+- **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
+- **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad, vuelo e inversión del ratón.
+- Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
+- Interfaz en español, con hotbar, brújula de estado, mensajes y modo depuración (`F3`).
+
+![Menú de control del mundo](docs/menu-mundo.png)
+
+## Requisitos
+
+- Rust estable (probado con 1.95 y 1.100). Si usas rustup, configura primero un
+  toolchain: `rustup default stable`.
+- Un enlazador de C (`cc`/gcc). En NixOS, `run.sh` lo aporta automáticamente
+  con `nix-shell -p gcc`.
+- Linux con OpenGL 2.1+ (macroquad usa GLSL 100). En Wayland/X11 funciona a través de X11.
+- En NixOS hacen falta las bibliotecas de X11/OpenGL en el entorno de ejecución (ver abajo).
+
+## Cómo ejecutar
+
+En **NixOS** (el entorno de este proyecto) usa el script incluido:
+
+```bash
+cd voxel-realms
+./run.sh
+```
+
+El script:
+
+1. Compila con tu `cargo`/rustup.
+2. Si no encuentra `cc`, compila dentro de `nix-shell -p gcc`.
+3. Añade `libX11`, `libGL`, Mesa, etc. al `LD_LIBRARY_PATH` antes de ejecutar,
+   porque macroquad las carga con `dlopen`.
+
+La primera compilación tarda un poco; después el juego arranca en unos segundos.
+
+En otras distribuciones (o si ya tienes gcc y las librerías gráficas):
+
+```bash
+rustup default stable
+cargo run --release
+```
+
+Si prefieres compilar y ejecutar el binario por separado:
+
+```bash
+cargo build --release
+./target/release/voxel-realms
+```
+
+## Controles
+
+| Acción | Tecla / botón |
+| --- | --- |
+| Mover | `W` `A` `S` `D` |
+| Saltar / subir volando | `Espacio` |
+| Bajar volando | `Ctrl` o `C` |
+| Correr | `Shift` |
+| Activar/desactivar vuelo | `F` |
+| Excavar | Clic izquierdo |
+| Colocar materia | Clic derecho |
+| Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
+| Cambiar de espacio | Rueda del ratón |
+| Menú del mundo | `Tab` o `Esc` |
+| Depuración (coordenadas, chunks, objetivo) | `F3` |
+
+Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
+
+## Estructura del proyecto
+
+```
+voxel-realms/
+├── Cargo.toml
+├── run.sh                 # lanzador para NixOS
+├── shaders/
+│   ├── terrain.vert/.frag # terreno, iluminación, niebla y detalle procedural
+│   ├── water.vert/.frag   # agua animada con Fresnel y espuma
+│   └── sky.vert/.frag     # cielo, sol, luna, estrellas y nubes
+├── src/
+│   ├── main.rs            # bucle principal, carga, menú, HUD, uniformes
+│   ├── world.rs           # densidad, generación, ruido, raycast y edición
+│   ├── mesher.rs          # marching tetrahedra, normales suaves, AO y agua
+│   ├── player.rs          # controlador FPS, física y colisiones
+│   ├── inventory.rs       # sustancias y hotbar de 10 espacios
+│   └── ui.rs              # UI inmediata: paneles, botones, sliders
+└── docs/                  # capturas de ejemplo
+```
+
+## Detalles técnicos
+
+- **Campo de densidad escalar** con valores positivos dentro de la materia y negativos en el aire. La superficie se extrae con marching tetrahedra (6 tetraedros por celda), lo que elimina las caras cuadradas y produce mallas cerradas entre chunks.
+- Las **normales se calculan por gradiente** del campo y se interpolan, de modo que la iluminación es suave. También se estima oclusión ambiental por vértice.
+- El renderizado usa tres `Material` de macroquad con shaders propios; los uniformes de sol, cielo, niebla, agua y exposición se actualizan cada fotograma.
+- El agua es una malla de gran extensión desplazada en el vertex shader y coloreada en el fragment shader.
+- La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
+- La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
+
+## Validación realizada
+
+- Compilación en modo `release` sin warnings.
+- Shaders validados con `glslangValidator`.
+- Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo día, atardecer, noche y menú.
+- Inventario comprobado: 10 espacios, con `0` mapeado al décimo.

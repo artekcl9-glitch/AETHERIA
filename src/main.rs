@@ -670,6 +670,7 @@ enum BuildTool {
     Floor,
     Water,
     Lava,
+    Tree,
 }
 
 impl BuildTool {
@@ -680,6 +681,7 @@ impl BuildTool {
             BuildTool::Floor => "Piso",
             BuildTool::Water => "Cubeta de agua",
             BuildTool::Lava => "Cubeta de lava",
+            BuildTool::Tree => "Arbol",
         }
     }
 
@@ -748,6 +750,43 @@ impl FluidSim {
             && p.z >= self.oz + 0.5
             && p.x <= self.ox + span - 0.5
             && p.z <= self.oz + span - 0.5
+    }
+
+    fn bounds(&self) -> (f32, f32, f32, f32) {
+        let span = SIM_N as f32 * SIM_CELL;
+        (self.ox, self.oz, self.ox + span, self.oz + span)
+    }
+
+    fn depth_at_world(&self, x: f32, z: f32) -> f32 {
+        let fx = (x - self.ox) / SIM_CELL;
+        let fz = (z - self.oz) / SIM_CELL;
+        if fx < 0.0 || fz < 0.0 || fx >= SIM_N as f32 || fz >= SIM_N as f32 {
+            return 0.0;
+        }
+        self.depth[fz as usize * SIM_N + fx as usize]
+    }
+
+    fn remove_at(&mut self, pos: Vec3, radius: f32) {
+        let r2 = radius * radius;
+        let x0 = (((pos.x - radius - self.ox) / SIM_CELL).floor() as i32).max(0);
+        let x1 = (((pos.x + radius - self.ox) / SIM_CELL).ceil() as i32)
+            .min(SIM_N as i32 - 1);
+        let z0 = (((pos.z - radius - self.oz) / SIM_CELL).floor() as i32).max(0);
+        let z1 = (((pos.z + radius - self.oz) / SIM_CELL).ceil() as i32)
+            .min(SIM_N as i32 - 1);
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let wx = self.ox + (x as f32 + 0.5) * SIM_CELL;
+                let wz = self.oz + (z as f32 + 0.5) * SIM_CELL;
+                let d2 = (wx - pos.x).powi(2) + (wz - pos.z).powi(2);
+                if d2 <= r2 {
+                    let i = z as usize * SIM_N + x as usize;
+                    self.depth[i] = 0.0;
+                    self.active[i] = false;
+                }
+            }
+        }
+        self.dirty = true;
     }
 
     fn add_fluid(&mut self, target: Vec3) {
@@ -1425,6 +1464,94 @@ fn build_tree_meshes(world: &World, texture: &Texture2D) -> Vec<Mesh> {
         .collect()
 }
 
+fn ray_aabb(eye: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0e9f32;
+    for i in 0..3 {
+        let e = [eye.x, eye.y, eye.z][i];
+        let d = [dir.x, dir.y, dir.z][i];
+        let lo = [min.x, min.y, min.z][i];
+        let hi = [max.x, max.y, max.z][i];
+        if d.abs() < 1.0e-6 {
+            if e < lo || e > hi {
+                return None;
+            }
+            continue;
+        }
+        let inv = 1.0 / d;
+        let mut t1 = (lo - e) * inv;
+        let mut t2 = (hi - e) * inv;
+        if t1 > t2 {
+            std::mem::swap(&mut t1, &mut t2);
+        }
+        tmin = tmin.max(t1);
+        tmax = tmax.min(t2);
+        if tmin > tmax {
+            return None;
+        }
+    }
+    if tmax < 0.0 {
+        None
+    } else {
+        Some(tmin.max(0.0))
+    }
+}
+
+fn ray_sphere(eye: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Option<f32> {
+    let oc = eye - center;
+    let b = oc.dot(dir);
+    let c = oc.dot(oc) - radius * radius;
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let root = disc.sqrt();
+    let t = -b - root;
+    if t >= 0.0 {
+        Some(t)
+    } else {
+        let t2 = -b + root;
+        if t2 >= 0.0 {
+            Some(t2)
+        } else {
+            None
+        }
+    }
+}
+
+fn settings_card(rect: Rect, title: &str, subtitle: &str) {
+    draw_rectangle(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        Color::new(0.055, 0.070, 0.085, 0.94),
+    );
+    draw_rectangle_lines(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        1.0,
+        Color::new(0.28, 0.33, 0.35, 0.8),
+    );
+    draw_rectangle(
+        rect.x,
+        rect.y,
+        rect.w,
+        2.0,
+        Color::new(0.92, 0.76, 0.42, 0.9),
+    );
+    ui::text_at(title, rect.x + 18.0, rect.y + 30.0, 17.0, ui::ACCENT);
+    ui::text_at(
+        subtitle,
+        rect.x + 18.0,
+        rect.y + 50.0,
+        12.0,
+        ui::TEXT_DIM,
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Game
 // ---------------------------------------------------------------------------
@@ -1433,12 +1560,14 @@ struct Game {
     world: World,
     meshes: HashMap<IVec3, Vec<Mesh>>,
     tree_meshes: Vec<Mesh>,
+    tree_alive: Vec<bool>,
     dirty: HashSet<IVec3>,
     player: Player,
     water_mesh: Mesh,
     texture: Texture2D,
     ui: ui::UiState,
     menu_open: bool,
+    menu_tab: usize,
     inventory_open: bool,
     ignore_look: bool,
     hit: Option<world::RayHit>,
@@ -1485,6 +1614,7 @@ impl Game {
         player.flying = false;
         let water_mesh = mesher::build_water_mesh(&world, texture);
         let tree_meshes = build_tree_meshes(&world, texture);
+        let tree_alive = vec![true; world.trees.len()];
 
         let screenshot = std::env::var("AETHERIA_SCREENSHOT").ok();
         let screenshot_frame = std::env::var("AETHERIA_FRAMES")
@@ -1538,12 +1668,14 @@ impl Game {
             world,
             meshes,
             tree_meshes,
+            tree_alive,
             dirty: HashSet::new(),
             player,
             water_mesh,
             texture: texture.clone(),
             ui: ui::UiState::new(),
             menu_open: false,
+            menu_tab: 0,
             inventory_open: false,
             ignore_look: true,
             hit: None,
@@ -1623,8 +1755,7 @@ impl Game {
             BuildTool::Sphere,
             BuildTool::Wall,
             BuildTool::Floor,
-            BuildTool::Water,
-            BuildTool::Lava,
+            BuildTool::Tree,
         ];
         let n = tools.len();
         let tau = std::f32::consts::TAU;
@@ -1692,6 +1823,7 @@ impl Game {
                 BuildTool::Floor => "Piso",
                 BuildTool::Water => "Agua",
                 BuildTool::Lava => "Lava",
+                BuildTool::Tree => "Arbol",
             };
             let label_r = (inner + outer) * 0.5;
             let lx = center.x + mid.cos() * label_r;
@@ -1735,6 +1867,21 @@ impl Game {
                 }
                 BuildTool::Lava => {
                     draw_circle(icon_c.x, icon_c.y, 10.0, Color::new(1.0, 0.36, 0.06, 1.0));
+                }
+                BuildTool::Tree => {
+                    draw_rectangle(
+                        icon_c.x - 2.0,
+                        icon_c.y - 2.0,
+                        4.0,
+                        14.0,
+                        Color::new(0.40, 0.26, 0.14, 1.0),
+                    );
+                    draw_circle(
+                        icon_c.x,
+                        icon_c.y - 6.0,
+                        9.0,
+                        Color::new(0.22, 0.52, 0.18, 1.0),
+                    );
                 }
             }
         }
@@ -1817,7 +1964,7 @@ impl Game {
         let cx = (hit.point.x * 2.0).round() * 0.5;
         let cz = (hit.point.z * 2.0).round() * 0.5;
         match self.build_tool {
-            BuildTool::Sphere | BuildTool::Water | BuildTool::Lava => None,
+            BuildTool::Sphere | BuildTool::Water | BuildTool::Lava | BuildTool::Tree => None,
             BuildTool::Wall => {
                 let half = vec3(2.0, 1.5, 0.075);
                 Some((vec3(cx, hit.point.y + half.y + 0.02, cz), half, yaw))
@@ -2051,6 +2198,74 @@ impl Game {
         }
     }
 
+    fn pick_tree(&self, eye: Vec3, dir: Vec3, max_dist: f32) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, tree) in self.world.trees.iter().enumerate() {
+            if !self.tree_alive.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let r = tree.radius + 0.35;
+            let t_trunk = ray_aabb(
+                eye,
+                dir,
+                vec3(tree.x - r, tree.ground - 0.2, tree.z - r),
+                vec3(
+                    tree.x + r,
+                    tree.ground + tree.height * 0.82,
+                    tree.z + r,
+                ),
+            );
+            let t_crown = ray_sphere(
+                eye,
+                dir,
+                vec3(tree.x, tree.ground + tree.height * 0.86, tree.z),
+                1.7 + tree.radius,
+            );
+            let t = match (t_trunk, t_crown) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(t) = t {
+                if t <= max_dist && best.map_or(true, |(_, bt)| t < bt) {
+                    best = Some((i, t));
+                }
+            }
+        }
+        best
+    }
+
+    fn plant_tree_at(&mut self, hit: &world::RayHit) {
+        let ground = if hit.normal.y > 0.5 {
+            hit.point.y
+        } else {
+            self.world.surface_height(hit.point.x, hit.point.z)
+        };
+        let seed = random_seed();
+        let mut state = seed | 1;
+        let mut rnd = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32) / (u32::MAX as f32)
+        };
+        let tree = world::TreeData {
+            x: hit.point.x,
+            z: hit.point.z,
+            ground,
+            height: 5.4 + rnd() * 3.6,
+            radius: 0.22 + rnd() * 0.15,
+            seed,
+        };
+        let mesh = build_tree_mesh(&tree, &self.texture);
+        self.world.trees.push(tree);
+        self.tree_meshes.push(mesh);
+        self.tree_alive.push(true);
+        self.notify("Arbol plantado");
+        self.place_cooldown = 0.35;
+    }
+
     fn fluid_surface(&self, hit: &world::RayHit) -> (Vec3, f32, f32) {
         let x = (hit.point.x * 2.0).round() * 0.5;
         let z = (hit.point.z * 2.0).round() * 0.5;
@@ -2095,6 +2310,69 @@ impl Game {
         }
     }
 
+    fn resolve_fluid_contacts(&mut self) {
+        let n = self.fluid_sims.len();
+        let mut contacts: Vec<(Vec3, bool)> = Vec::new();
+        'pairs: for wi in 0..n {
+            if self.fluid_sims[wi].kind != FluidKind::Water {
+                continue;
+            }
+            for li in 0..n {
+                if self.fluid_sims[li].kind != FluidKind::Lava {
+                    continue;
+                }
+                let (wx0, wz0, wx1, wz1) = self.fluid_sims[wi].bounds();
+                let (lx0, lz0, lx1, lz1) = self.fluid_sims[li].bounds();
+                if wx1 < lx0 || lx1 < wx0 || wz1 < lz0 || lz1 < wz0 {
+                    continue;
+                }
+                let lava = &self.fluid_sims[li];
+                for z in 0..SIM_N {
+                    for x in 0..SIM_N {
+                        let i = z * SIM_N + x;
+                        let ld = lava.depth[i];
+                        if ld <= 0.02 {
+                            continue;
+                        }
+                        let cwx = lava.ox + (x as f32 + 0.5) * SIM_CELL;
+                        let cwz = lava.oz + (z as f32 + 0.5) * SIM_CELL;
+                        if cwx < wx0 || cwx > wx1 || cwz < wz0 || cwz > wz1 {
+                            continue;
+                        }
+                        let wd = self.fluid_sims[wi].depth_at_world(cwx, cwz);
+                        if wd <= 0.02 {
+                            continue;
+                        }
+                        let y = if !lava.floor[i].is_nan() {
+                            lava.floor[i] + (ld * 0.5).min(0.75)
+                        } else {
+                            self.world.surface_height(cwx, cwz) + 0.35
+                        };
+                        contacts.push((vec3(cwx, y, cwz), ld > 0.28));
+                        if contacts.len() >= 32 {
+                            break 'pairs;
+                        }
+                    }
+                }
+            }
+        }
+        if contacts.is_empty() {
+            return;
+        }
+        for (idx, (pos, deep)) in contacts.into_iter().enumerate() {
+            let substance = if deep || idx % 3 == 0 {
+                Substance::Obsidian
+            } else {
+                Substance::Stone
+            };
+            let (min, max) = self.world.edit_sphere(pos, 0.55, true, substance);
+            self.mark_dirty(min, max);
+            for sim in &mut self.fluid_sims {
+                sim.remove_at(pos, 0.85);
+            }
+        }
+    }
+
     fn draw_build_preview(&self) {
         if self.build_tool == BuildTool::Sphere {
             return;
@@ -2115,6 +2393,28 @@ impl Game {
             for i in 1..=segments {
                 let a = i as f32 / segments as f32 * std::f32::consts::TAU;
                 let p = vec3(c.x + a.cos() * r, y, c.z + a.sin() * r);
+                draw_line_3d(prev, p, col);
+                prev = p;
+            }
+            return;
+        }
+        if self.build_tool == BuildTool::Tree {
+            let ground = if hit.normal.y > 0.5 {
+                hit.point.y
+            } else {
+                self.world.surface_height(hit.point.x, hit.point.z)
+            };
+            let y = ground + 0.05;
+            let r = 1.0;
+            let col = Color::new(0.46, 0.90, 0.40, 0.95);
+            let mut prev = vec3(hit.point.x + r, y, hit.point.z);
+            for i in 1..=32 {
+                let a = i as f32 / 32.0 * std::f32::consts::TAU;
+                let p = vec3(
+                    hit.point.x + a.cos() * r,
+                    y,
+                    hit.point.z + a.sin() * r,
+                );
                 draw_line_3d(prev, p, col);
                 prev = p;
             }
@@ -2363,6 +2663,9 @@ impl Game {
         if let Some(f) = self.force_menu_frame {
             if self.frame == f {
                 self.set_menu(true);
+                if let Ok(v) = std::env::var("AETHERIA_TAB") {
+                    self.menu_tab = v.parse::<usize>().unwrap_or(0).min(2);
+                }
             }
         }
         if let Some(f) = self.force_inventory_frame {
@@ -2408,6 +2711,26 @@ impl Game {
             self.build_tool = BuildTool::Wall;
             self.piece_rotation = 0;
             self.notify("Piezas de prueba colocadas");
+        }
+        // Validation helper: plant a tree in front and check the pick ray.
+        if std::env::var("AETHERIA_TREETEST").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let ground = self.world.surface_height(p.x, p.z);
+            let hit = world::RayHit {
+                point: vec3(p.x + f.x * 7.0, ground, p.z + f.z * 7.0),
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            self.plant_tree_at(&hit);
+            let tree = *self.world.trees.last().unwrap();
+            let eye = self.player.eye();
+            let target = vec3(tree.x, tree.ground + tree.height * 0.7, tree.z);
+            let dir = (target - eye).normalize_or_zero();
+            println!("tree pick: {:?}", self.pick_tree(eye, dir, 40.0));
+            self.build_tool = BuildTool::Tree;
         }
         // Validation helper: place one water pool and one lava pool.
         if std::env::var("AETHERIA_FLUIDS").is_ok() && self.frame == 8 {
@@ -2527,6 +2850,7 @@ impl Game {
         self.stream_meshes(settings);
         self.update_water_fx(dt);
         self.update_fluid_sims(dt);
+        self.resolve_fluid_contacts();
 
         self.draw_scene(settings, materials);
         self.draw_hud(settings, inventory);
@@ -2681,6 +3005,23 @@ impl Game {
 
         let left = is_mouse_button_down(MouseButton::Left);
         if left && self.action_cooldown <= 0.0 {
+            let mut tree_mined = false;
+            if let Some((ti, t)) = self.pick_tree(aim_eye, aim_dir, reach) {
+                let terrain_blocked = self
+                    .hit
+                    .map(|h| h.distance + 0.2 < t)
+                    .unwrap_or(false);
+                if !terrain_blocked {
+                    self.tree_alive[ti] = false;
+                    inventory.add(Substance::Wood, 6);
+                    inventory.add(Substance::Leaves, 2);
+                    self.notify("Arbol talado: +6 Madera, +2 Hojas");
+                    self.action_cooldown = 0.32;
+                    self.hit = None;
+                    tree_mined = true;
+                }
+            }
+            if !tree_mined {
             if let Some(hit) = self.hit {
                 let radius = settings.brush;
                 let center = hit.point + aim_dir * (radius * 0.12);
@@ -2715,6 +3056,7 @@ impl Game {
                 }
                 self.action_cooldown = 0.16;
                 self.hit = None;
+            }
             }
         }
 
@@ -2767,6 +3109,10 @@ impl Game {
                     }
                     BuildTool::Lava => {
                         self.place_fluid(&hit, FluidKind::Lava);
+                        self.hit = None;
+                    }
+                    BuildTool::Tree => {
+                        self.plant_tree_at(&hit);
                         self.hit = None;
                     }
                 }
@@ -2962,7 +3308,16 @@ impl Game {
         }
 
         // Mesh trees (real trunks, branches and foliage clusters).
-        for (tree, mesh) in self.world.trees.iter().zip(self.tree_meshes.iter()) {
+        for (i, (tree, mesh)) in self
+            .world
+            .trees
+            .iter()
+            .zip(self.tree_meshes.iter())
+            .enumerate()
+        {
+            if !self.tree_alive.get(i).copied().unwrap_or(false) {
+                continue;
+            }
             let d2 = (vec3(tree.x, tree.ground, tree.z) - eye).length_squared();
             if d2 <= radius2 {
                 draw_mesh(mesh);
@@ -3077,6 +3432,9 @@ impl Game {
     }
 
     fn draw_hud(&self, settings: &Settings, inventory: &Inventory) {
+        if self.inventory_open {
+            return;
+        }
         let sw = screen_width();
         let sh = screen_height();
 
@@ -3267,6 +3625,9 @@ impl Game {
                 "Modo {}   |   clic derecho para verter   |   G rueda",
                 self.build_tool.label()
             ),
+            BuildTool::Tree => {
+                "Modo Arbol   |   clic derecho para plantar   |   G rueda".to_owned()
+            }
             BuildTool::Wall | BuildTool::Floor => format!(
                 "Modo {} de {}  {} grados   |   G rueda   |   R rotar",
                 self.build_tool.label(),
@@ -3340,7 +3701,7 @@ impl Game {
         draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.008, 0.012, 0.018, 0.58));
 
         let panel_w = 860.0f32.min(sw - 40.0);
-        let panel_h = 590.0f32.min(sh - 30.0);
+        let panel_h = 700.0f32.min(sh - 20.0);
         let px = (sw - panel_w) * 0.5;
         let py = (sh - panel_h) * 0.5;
         ui::panel(Rect::new(px, py, panel_w, panel_h));
@@ -3526,21 +3887,28 @@ impl Game {
             (base.b + 0.16).min(1.0),
             1.0,
         );
-        let tool_w = (grid_w - 4.0 * 12.0) / 5.0;
-        let tool_gap = 12.0f32;
-        let tool_h = 110.0f32;
+        let tool_gap = 14.0f32;
+        let tool_w = (grid_w - 2.0 * tool_gap) / 3.0;
+        let tool_h = 100.0f32;
         let tools = [
             BuildTool::Sphere,
             BuildTool::Wall,
             BuildTool::Floor,
+            BuildTool::Tree,
             BuildTool::Water,
             BuildTool::Lava,
         ];
-        let tools_w = 5.0 * tool_w + 4.0 * tool_gap;
+        let tools_w = 3.0 * tool_w + 2.0 * tool_gap;
         let tx0 = px + (panel_w - tools_w) * 0.5;
         let ty = py + 400.0;
         for (k, tool) in tools.iter().enumerate() {
-            let rect = Rect::new(tx0 + k as f32 * (tool_w + tool_gap), ty, tool_w, tool_h);
+            let ty = ty + (k / 3) as f32 * (tool_h + tool_gap);
+            let rect = Rect::new(
+                tx0 + (k % 3) as f32 * (tool_w + tool_gap),
+                ty,
+                tool_w,
+                tool_h,
+            );
             let hover = rect.contains(vec2(mx, my));
             let active = self.build_tool == *tool;
             if hover {
@@ -3636,17 +4004,39 @@ impl Game {
                     );
                     draw_rectangle(cx - 16.0, ty + 38.0, 32.0, 3.0, metal_dark);
                 }
+                BuildTool::Tree => {
+                    draw_rectangle(
+                        cx - 3.0,
+                        ty + 50.0,
+                        6.0,
+                        20.0,
+                        Color::new(0.40, 0.26, 0.14, 1.0),
+                    );
+                    draw_circle(
+                        cx,
+                        ty + 44.0,
+                        13.0,
+                        Color::new(0.22, 0.52, 0.18, 1.0),
+                    );
+                    draw_circle(
+                        cx - 7.0,
+                        ty + 48.0,
+                        8.0,
+                        Color::new(0.26, 0.58, 0.20, 1.0),
+                    );
+                }
             }
             let hint = match *tool {
                 BuildTool::Sphere => "esfera de materia",
                 BuildTool::Wall | BuildTool::Floor => "R: girar 90 grados",
                 BuildTool::Water | BuildTool::Lava => "clic derecho: verter",
+                BuildTool::Tree => "clic derecho: plantar",
             };
             let hd = measure_text(hint, None, 11, 1.0);
             draw_text(
                 hint,
                 rect.x + (rect.w - hd.width) * 0.5,
-                ty + 100.0,
+                ty + 92.0,
                 11.0,
                 Color::new(0.58, 0.64, 0.62, 0.95),
             );
@@ -3680,270 +4070,123 @@ impl Game {
     fn draw_menu(&mut self, settings: &mut Settings) -> bool {
         let sw = screen_width();
         let sh = screen_height();
-        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.008, 0.012, 0.018, 0.72));
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.004, 0.007, 0.012, 0.80));
 
-        let panel_w = 940.0f32.min(sw - 40.0);
-        let panel_h = 690.0f32.min(sh - 24.0);
+        let panel_w = 980.0f32.min(sw - 32.0);
+        let panel_h = 680.0f32.min(sh - 16.0);
         let px = (sw - panel_w) * 0.5;
         let py = (sh - panel_h) * 0.5;
         ui::panel(Rect::new(px, py, panel_w, panel_h));
 
         ui::text_at(
-            "CONTROL DEL MUNDO",
+            "AJUSTES",
             px + 40.0,
-            py + 48.0,
-            34.0,
+            py + 52.0,
+            36.0,
             Color::new(0.96, 0.90, 0.76, 1.0),
         );
         ui::text_at(
-            "Esculpe el planeta. Los cambios de terreno se hornean al aplicar.",
+            "AETHERIA - configuracion general",
             px + 41.0,
-            py + 74.0,
-            15.0,
+            py + 76.0,
+            14.0,
             ui::TEXT_DIM,
         );
-        if FLAT_WORLD {
-            ui::text_at(
-                "MODO PLANO TEMPORAL: generacion natural y agua desactivados; arboles de malla presentes.",
-                px + 41.0,
-                py + 94.0,
-                13.0,
-                Color::new(0.98, 0.78, 0.38, 0.95),
-            );
-        }
         ui::right_text(
-            &format!("Semilla actual del mundo: {}", self.world.params.seed),
+            &format!("Semilla actual: {}", self.world.params.seed),
             px + panel_w - 40.0,
-            py + 48.0,
-            14.0,
-            Color::new(0.55, 0.62, 0.60, 0.9),
+            py + 46.0,
+            13.0,
+            Color::new(0.58, 0.64, 0.62, 0.95),
         );
-
-        let col_w = (panel_w - 120.0) * 0.5;
-        let left_x = px + 40.0;
-        let right_x = px + 40.0 + col_w + 40.0;
-
-        ui::text_at("TERRENO", left_x, py + 112.0, 18.0, ui::ACCENT);
-        ui::text_at("EXPERIENCIA", right_x, py + 112.0, 18.0, ui::ACCENT);
-
-        // Seed row.
-        let mut sy = py + 130.0;
-        ui::text_at("SEMILLA", left_x, sy + 10.0, 16.0, ui::TEXT_DIM);
         ui::right_text(
-            &settings.seed.to_string(),
-            left_x + col_w - 210.0,
-            sy + 12.0,
-            20.0,
-            ui::ACCENT,
-        );
-        if self
-            .ui
-            .button(Rect::new(left_x + col_w - 196.0, sy - 10.0, 52.0, 30.0), "-", false)
-        {
-            settings.seed = settings.seed.wrapping_sub(1);
-        }
-        if self
-            .ui
-            .button(Rect::new(left_x + col_w - 136.0, sy - 10.0, 52.0, 30.0), "+", false)
-        {
-            settings.seed = settings.seed.wrapping_add(1);
-        }
-        if self.ui.button(
-            Rect::new(left_x + col_w - 76.0, sy - 10.0, 76.0, 30.0),
-            "AZAR",
-            false,
-        ) {
-            settings.seed = random_seed();
-        }
-
-        sy += 62.0;
-        self.ui.slider(
-            "hora",
-            left_x,
-            sy,
-            col_w,
-            "HORA DEL DIA",
-            &mut settings.time_hours,
-            0.0,
-            24.0,
-            1,
-        );
-        sy += 62.0;
-        self.ui.slider(
-            "velocidad",
-            left_x,
-            sy,
-            col_w,
-            "VELOCIDAD DEL TIEMPO (h/s)",
-            &mut settings.time_speed,
-            0.0,
-            0.20,
-            3,
-        );
-        sy += 62.0;
-        self.ui.slider(
-            "mar",
-            left_x,
-            sy,
-            col_w,
-            "NIVEL DEL MAR",
-            &mut settings.sea_level,
-            18.0,
-            45.0,
-            1,
-        );
-        sy += 62.0;
-        self.ui.slider(
-            "amplitud",
-            left_x,
-            sy,
-            col_w,
-            "AMPLITUD DEL RELIEVE",
-            &mut settings.amplitude,
-            0.35,
-            2.0,
-            2,
-        );
-        sy += 62.0;
-        self.ui.slider(
-            "cuevas",
-            left_x,
-            sy,
-            col_w,
-            "CUEVAS Y CAVERNAS",
-            &mut settings.caves,
-            0.0,
-            2.0,
-            2,
+            if FLAT_WORLD {
+                "MUNDO PLANO TEMPORAL"
+            } else {
+                "MUNDO NATURAL"
+            },
+            px + panel_w - 40.0,
+            py + 68.0,
+            13.0,
+            Color::new(0.98, 0.78, 0.38, 0.95),
         );
 
-        // Quick time buttons.
-        let qy = py + 512.0;
-        let bw = (col_w - 3.0 * 8.0) / 4.0;
-        if self.ui.button(Rect::new(left_x, qy, bw, 30.0), "AMANECER", false) {
-            settings.time_hours = 6.2;
-        }
-        if self.ui.button(Rect::new(left_x + (bw + 8.0), qy, bw, 30.0), "MEDIODIA", false) {
-            settings.time_hours = 12.0;
-        }
-        if self.ui.button(Rect::new(left_x + (bw + 8.0) * 2.0, qy, bw, 30.0), "OCASO", false) {
-            settings.time_hours = 18.2;
-        }
-        if self.ui.button(Rect::new(left_x + (bw + 8.0) * 3.0, qy, bw, 30.0), "NOCHE", false) {
-            settings.time_hours = 0.0;
-        }
-
-        // Right column.
-        let mut ry = py + 130.0;
-        let mut rd = settings.render_distance as f32;
-        if self.ui.slider(
-            "distancia",
-            right_x,
-            ry,
-            col_w,
-            "DISTANCIA DE DIBUJADO",
-            &mut rd,
-            2.0,
-            9.0,
-            1,
-        ) {
-            settings.render_distance = rd.round() as i32;
-        }
-        ry += 62.0;
-        self.ui.slider(
-            "niebla",
-            right_x,
-            ry,
-            col_w,
-            "DENSIDAD DE NIEBLA",
-            &mut settings.fog,
-            0.001,
-            0.030,
-            3,
-        );
-        ry += 62.0;
-        self.ui.slider(
-            "exposicion",
-            right_x,
-            ry,
-            col_w,
-            "EXPOSICION / BRILLO",
-            &mut settings.exposure,
-            0.55,
-            1.9,
-            2,
-        );
-        ry += 62.0;
-        self.ui.slider(
-            "gravedad",
-            right_x,
-            ry,
-            col_w,
-            "GRAVEDAD",
-            &mut settings.gravity,
-            7.0,
-            32.0,
-            1,
-        );
-        ry += 62.0;
-        self.ui.slider(
-            "pincel",
-            right_x,
-            ry,
-            col_w,
-            "RADIO DEL PINCEL (m)",
-            &mut settings.brush,
-            0.6,
-            4.0,
-            1,
-        );
-        ry += 62.0;
-        self.ui.slider(
-            "sensibilidad",
-            right_x,
-            ry,
-            col_w,
-            "SENSIBILIDAD DEL RATON",
-            &mut settings.sensitivity,
-            0.0100,
-            0.3000,
-            4,
-        );
-
-        let ty = py + 508.0;
-        let mut flying = self.player.flying;
-        if self.ui.toggle(Rect::new(right_x, ty, 180.0, 32.0), "MODO VUELO", &mut flying) {
-            self.player.flying = flying;
-            self.player.vel.y = 0.0;
-        }
-        self.ui.toggle(
-            Rect::new(right_x + 200.0, ty, col_w - 200.0, 32.0),
-            "INVERTIR X/Y",
-            &mut settings.invert_mouse,
-        );
-        let mut third = self.third_person;
-        if self.ui.toggle(
-            Rect::new(left_x, py + 560.0, 330.0, 32.0),
-            "CAMARA EN TERCERA PERSONA",
-            &mut third,
-        ) {
-            self.third_person = third;
-        }
-
-        if settings.pending_world_changes(&self.world) {
-            ui::text_at(
-                "CAMBIOS DE TERRENO SIN APLICAR",
-                right_x,
-                ty + 52.0,
-                14.0,
-                Color::new(0.95, 0.70, 0.35, 1.0),
+        let tabs = ["MUNDO", "GRAFICOS", "JUEGO"];
+        let tab_w = 156.0f32;
+        let tab_gap = 8.0f32;
+        let tab_y = py + 96.0;
+        let mut tab_x = px + 40.0;
+        for (i, label) in tabs.iter().enumerate() {
+            let rect = Rect::new(tab_x, tab_y, tab_w, 32.0);
+            let hover = rect.contains(vec2(mouse_position().0, mouse_position().1));
+            let active = self.menu_tab == i;
+            if hover {
+                self.ui.hover = true;
+            }
+            if hover && is_mouse_button_pressed(MouseButton::Left) {
+                self.menu_tab = i;
+            }
+            let fill = if active {
+                Color::new(0.46, 0.35, 0.13, 0.95)
+            } else if hover {
+                Color::new(0.13, 0.16, 0.18, 0.96)
+            } else {
+                Color::new(0.075, 0.09, 0.105, 0.94)
+            };
+            draw_rectangle(rect.x, rect.y, rect.w, rect.h, fill);
+            draw_rectangle_lines(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                1.2,
+                if active {
+                    Color::new(0.98, 0.80, 0.40, 1.0)
+                } else if hover {
+                    Color::new(0.76, 0.70, 0.52, 0.9)
+                } else {
+                    Color::new(0.30, 0.35, 0.36, 0.75)
+                },
             );
+            let dims = measure_text(label, None, 15, 1.0);
+            draw_text(
+                label,
+                rect.x + (rect.w - dims.width) * 0.5,
+                rect.y + 21.0,
+                15.0,
+                if active {
+                    Color::new(0.99, 0.92, 0.72, 1.0)
+                } else {
+                    Color::new(0.74, 0.79, 0.77, 0.95)
+                },
+            );
+            tab_x += tab_w + tab_gap;
+        }
+        draw_line(
+            px + 40.0,
+            py + 138.0,
+            px + panel_w - 40.0,
+            py + 138.0,
+            1.0,
+            Color::new(0.28, 0.33, 0.35, 0.65),
+        );
+
+        let cx = px + 40.0;
+        let col_gap = 24.0f32;
+        let col_w = (panel_w - 80.0 - col_gap) * 0.5;
+        let left = Rect::new(cx, py + 152.0, col_w, 402.0);
+        let right = Rect::new(cx + col_w + col_gap, py + 152.0, col_w, 402.0);
+
+        match self.menu_tab {
+            0 => self.draw_menu_world(settings, left, right),
+            1 => self.draw_menu_graphics(settings, left, right),
+            _ => self.draw_menu_game(settings, left, right),
         }
 
-        // Footer.
-        let apply = Rect::new(left_x, py + 612.0, 340.0, 46.0);
-        let respawn = Rect::new(left_x + 356.0, py + 612.0, 240.0, 46.0);
-        let close = Rect::new(left_x + 612.0, py + 612.0, 200.0, 46.0);
+        let footer_y = py + panel_h - 76.0;
+        let apply = Rect::new(cx, footer_y, 320.0, 44.0);
+        let respawn = Rect::new(cx + 336.0, footer_y, 240.0, 44.0);
+        let close = Rect::new(cx + 592.0, footer_y, 220.0, 44.0);
         if self.ui.button(apply, "APLICAR Y REGENERAR", true) {
             self.set_menu(false);
             show_mouse(false);
@@ -3961,14 +4204,386 @@ impl Game {
         }
 
         ui::text_at(
-            "TAB / ESC vuelve al juego. Arrastra los deslizadores para cambiar el mundo.",
-            left_x,
-            py + panel_h - 14.0,
-            13.0,
-            Color::new(0.48, 0.55, 0.54, 0.9),
+            "Los cambios de terreno se aplican al regenerar. El resto se aplica al instante.",
+            cx,
+            py + panel_h - 16.0,
+            12.0,
+            Color::new(0.50, 0.57, 0.55, 0.95),
+        );
+        false
+    }
+
+    fn draw_menu_world(&mut self, settings: &mut Settings, left: Rect, right: Rect) {
+        settings_card(left, "TERRENO", "Semilla y forma del mundo");
+        settings_card(right, "MUNDO ACTUAL", "Resumen y modo de prueba");
+
+        let mut sy = left.y + 78.0;
+        ui::text_at("SEMILLA", left.x + 18.0, sy + 10.0, 16.0, ui::TEXT_DIM);
+        ui::right_text(
+            &settings.seed.to_string(),
+            left.x + left.w - 210.0,
+            sy + 12.0,
+            20.0,
+            ui::ACCENT,
+        );
+        if self.ui.button(
+            Rect::new(left.x + left.w - 196.0, sy - 8.0, 50.0, 30.0),
+            "-",
+            false,
+        ) {
+            settings.seed = settings.seed.wrapping_sub(1);
+        }
+        if self.ui.button(
+            Rect::new(left.x + left.w - 138.0, sy - 8.0, 50.0, 30.0),
+            "+",
+            false,
+        ) {
+            settings.seed = settings.seed.wrapping_add(1);
+        }
+        if self.ui.button(
+            Rect::new(left.x + left.w - 80.0, sy - 8.0, 62.0, 30.0),
+            "AZAR",
+            false,
+        ) {
+            settings.seed = random_seed();
+        }
+
+        sy += 60.0;
+        let sw = left.w - 36.0;
+        for (id, label, value, min, max, dec) in [
+            (
+                "sea",
+                "NIVEL DEL MAR",
+                &mut settings.sea_level,
+                18.0f32,
+                45.0f32,
+                1usize,
+            ),
+            (
+                "amp",
+                "AMPLITUD DEL RELIEVE",
+                &mut settings.amplitude,
+                0.35,
+                2.0,
+                2,
+            ),
+            (
+                "caves",
+                "CUEVAS Y CAVERNAS",
+                &mut settings.caves,
+                0.0,
+                2.0,
+                2,
+            ),
+            (
+                "over",
+                "VOLADIZOS / OVERHANGS",
+                &mut settings.overhang,
+                0.0,
+                8.0,
+                1,
+            ),
+        ] {
+            let changed = self
+                .ui
+                .slider(id, left.x + 18.0, sy, sw, label, value, min, max, dec);
+            let _ = changed;
+            sy += 58.0;
+        }
+
+        ui::text_at(
+            "Los cambios de terreno se hornean al regenerar.",
+            left.x + 18.0,
+            left.y + left.h - 18.0,
+            12.0,
+            ui::TEXT_DIM,
         );
 
-        false
+        let mut ty = right.y + 78.0;
+        ui::text_at(
+            &format!("Semilla {}", self.world.params.seed),
+            right.x + 18.0,
+            ty,
+            16.0,
+            ui::ACCENT,
+        );
+        ty += 28.0;
+        ui::text_at(
+            if FLAT_WORLD {
+                "Modo: plano temporal (hierba, arboles de malla)."
+            } else {
+                "Modo: mundo natural (colinas, costas y arboles)."
+            },
+            right.x + 18.0,
+            ty,
+            13.0,
+            Color::new(0.72, 0.78, 0.74, 0.95),
+        );
+        ty += 24.0;
+        ui::text_at(
+            &format!(
+                "Chunks cargados: {}   Arboles: {}",
+                self.meshes.len(),
+                self.world.trees.len()
+            ),
+            right.x + 18.0,
+            ty,
+            13.0,
+            Color::new(0.66, 0.72, 0.70, 0.95),
+        );
+        ty += 36.0;
+        ui::text_at(
+            "Ajustes instantaneos:",
+            right.x + 18.0,
+            ty,
+            14.0,
+            Color::new(0.86, 0.84, 0.72, 0.95),
+        );
+        ty += 22.0;
+        for line in [
+            "hora, velocidad y graficos",
+            "sensibilidad y camara",
+            "vuelo, pincel y gravedad",
+        ] {
+            ui::text_at(
+                &format!("- {}", line),
+                right.x + 26.0,
+                ty,
+                13.0,
+                Color::new(0.62, 0.69, 0.66, 0.95),
+            );
+            ty += 21.0;
+        }
+        ty += 10.0;
+        if settings.pending_world_changes(&self.world) {
+            ui::text_at(
+                "TIENES CAMBIOS DE TERRENO SIN APLICAR",
+                right.x + 18.0,
+                ty,
+                13.0,
+                Color::new(0.98, 0.72, 0.34, 1.0),
+            );
+        }
+        if FLAT_WORLD {
+            ui::text_at(
+                "MODO PLANO TEMPORAL ACTIVO",
+                right.x + 18.0,
+                right.y + right.h - 20.0,
+                12.0,
+                Color::new(0.98, 0.78, 0.38, 0.95),
+            );
+        }
+    }
+
+    fn draw_menu_graphics(&mut self, settings: &mut Settings, left: Rect, right: Rect) {
+        settings_card(left, "RENDIMIENTO", "Distancia, niebla y exposicion");
+        settings_card(right, "CAMARA E INTERFAZ", "Vista y datos de pantalla");
+
+        let mut sy = left.y + 82.0;
+        let sw = left.w - 36.0;
+        let mut distance = settings.render_distance as f32;
+        if self.ui.slider(
+            "dist",
+            left.x + 18.0,
+            sy,
+            sw,
+            "DISTANCIA DE DIBUJADO",
+            &mut distance,
+            2.0,
+            9.0,
+            1,
+        ) {
+            settings.render_distance = distance.round() as i32;
+        }
+        sy += 64.0;
+        self.ui.slider(
+            "fog",
+            left.x + 18.0,
+            sy,
+            sw,
+            "DENSIDAD DE NIEBLA",
+            &mut settings.fog,
+            0.001,
+            0.030,
+            3,
+        );
+        sy += 64.0;
+        self.ui.slider(
+            "exposure",
+            left.x + 18.0,
+            sy,
+            sw,
+            "EXPOSICION / BRILLO",
+            &mut settings.exposure,
+            0.55,
+            1.9,
+            2,
+        );
+        sy += 72.0;
+        ui::text_at(
+            "Mas distancia = mas chunks visibles y menos FPS.",
+            left.x + 18.0,
+            sy,
+            12.0,
+            ui::TEXT_DIM,
+        );
+
+        let mut ty = right.y + 82.0;
+        let mut third = self.third_person;
+        if self.ui.toggle(
+            Rect::new(right.x + 18.0, ty, right.w - 36.0, 32.0),
+            "CAMARA EN TERCERA PERSONA",
+            &mut third,
+        ) {
+            self.third_person = third;
+        }
+        ty += 48.0;
+        ui::text_at(
+            &format!(
+                "Resolucion: {} x {}",
+                screen_width() as i32,
+                screen_height() as i32
+            ),
+            right.x + 18.0,
+            ty,
+            13.0,
+            Color::new(0.66, 0.72, 0.70, 0.95),
+        );
+        ty += 22.0;
+        ui::text_at(
+            &format!("FPS: {}", get_fps()),
+            right.x + 18.0,
+            ty,
+            13.0,
+            Color::new(0.66, 0.72, 0.70, 0.95),
+        );
+        ty += 34.0;
+        ui::text_at(
+            "F5 tambien cambia de camara en el juego.",
+            right.x + 18.0,
+            ty,
+            12.0,
+            ui::TEXT_DIM,
+        );
+    }
+
+    fn draw_menu_game(&mut self, settings: &mut Settings, left: Rect, right: Rect) {
+        settings_card(left, "TIEMPO", "Ciclo de dia y noche");
+        settings_card(right, "MOVIMIENTO Y RATON", "Fisica, pincel y controles");
+
+        let mut sy = left.y + 82.0;
+        let sw = left.w - 36.0;
+        self.ui.slider(
+            "hour",
+            left.x + 18.0,
+            sy,
+            sw,
+            "HORA DEL DIA",
+            &mut settings.time_hours,
+            0.0,
+            24.0,
+            1,
+        );
+        sy += 64.0;
+        self.ui.slider(
+            "speed",
+            left.x + 18.0,
+            sy,
+            sw,
+            "VELOCIDAD DEL TIEMPO (h/s)",
+            &mut settings.time_speed,
+            0.0,
+            0.20,
+            3,
+        );
+        sy += 78.0;
+        let bw = (sw - 3.0 * 8.0) / 4.0;
+        if self.ui.button(Rect::new(left.x + 18.0, sy, bw, 28.0), "ALBA", false) {
+            settings.time_hours = 6.2;
+        }
+        if self.ui.button(
+            Rect::new(left.x + 18.0 + (bw + 8.0), sy, bw, 28.0),
+            "MEDIODIA",
+            false,
+        ) {
+            settings.time_hours = 12.0;
+        }
+        if self.ui.button(
+            Rect::new(left.x + 18.0 + (bw + 8.0) * 2.0, sy, bw, 28.0),
+            "OCASO",
+            false,
+        ) {
+            settings.time_hours = 18.2;
+        }
+        if self.ui.button(
+            Rect::new(left.x + 18.0 + (bw + 8.0) * 3.0, sy, bw, 28.0),
+            "NOCHE",
+            false,
+        ) {
+            settings.time_hours = 0.0;
+        }
+
+        let mut ry = right.y + 80.0;
+        let rw = right.w - 36.0;
+        self.ui.slider(
+            "gravity",
+            right.x + 18.0,
+            ry,
+            rw,
+            "GRAVEDAD",
+            &mut settings.gravity,
+            7.0,
+            32.0,
+            1,
+        );
+        ry += 58.0;
+        self.ui.slider(
+            "brush",
+            right.x + 18.0,
+            ry,
+            rw,
+            "RADIO DEL PINCEL (m)",
+            &mut settings.brush,
+            0.6,
+            4.0,
+            1,
+        );
+        ry += 58.0;
+        self.ui.slider(
+            "sens",
+            right.x + 18.0,
+            ry,
+            rw,
+            "SENSIBILIDAD DEL RATON",
+            &mut settings.sensitivity,
+            0.0100,
+            0.3000,
+            4,
+        );
+        ry += 64.0;
+        self.ui.toggle(
+            Rect::new(right.x + 18.0, ry, rw, 32.0),
+            "INVERTIR X/Y",
+            &mut settings.invert_mouse,
+        );
+        ry += 44.0;
+        let mut flying = self.player.flying;
+        if self.ui.toggle(
+            Rect::new(right.x + 18.0, ry, rw, 32.0),
+            "MODO VUELO",
+            &mut flying,
+        ) {
+            self.player.flying = flying;
+            self.player.vel.y = 0.0;
+        }
+        ry += 48.0;
+        ui::text_at(
+            "F5 camara  |  G rueda  |  R rotar  |  E inventario",
+            right.x + 18.0,
+            ry,
+            12.0,
+            ui::TEXT_DIM,
+        );
     }
 
     fn finish_frame(&mut self) {

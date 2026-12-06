@@ -16,16 +16,17 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
-- **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Pared**, **Piso**, **Cubeta de agua** y **Cubeta de lava** en su propia fila. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada, se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
+- **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia seccion. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada, se giran en pasos de 90° con `R`, tienen vista previa y colisión.
 - **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
 - **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes.
-- **Árboles realistas**: troncos, ramas y racimos de hojas modelados con mallas suaves de más polígonos, no con densidad voxel. Aparecen en el mundo plano y en el natural.
-- **Rueda de herramientas** (`G`): menú circular interactivo con Pincel, Pared, Piso, Agua y Lava; se elige con el ratón.
+- **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** y **obsidiana** (mezcla según profundidad de lava y posición), y los fluidos se retiran de ese punto.
+- **Árboles realistas y talables**: troncos, ramas y racimos de hojas modelados con mallas suaves de más polígonos. Se pueden **minar con clic izquierdo** para obtener Madera/Hojas y **plantar** con la herramienta Arbol y clic derecho.
+- **Rueda de herramientas** (`G`): menú circular interactivo con Pincel, Pared, Piso y Arbol. Las cubetas de agua/lava quedan solo en el inventario.
 - **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
-- **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, con nombre, cantidad y selección con un clic, más la fila de herramientas **Pincel / Pared / Piso / Cubeta de agua / Cubeta de lava**.
-- **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
-- **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. Por ahora el juego arranca en **primera persona**; `V` activa la tercera persona con el avatar (también se cambia desde el menú).
+- **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, más la seccion de herramientas **Pincel / Pared / Piso / Arbol / Cubeta de agua / Cubeta de lava**, con tarjetas y contadores.
+- **Menú de ajustes** (`Tab` / `Esc`): panel con pestañas **MUNDO**, **GRAFICOS** y **JUEGO**, secciones, tarjetas y controles agrupados; sin guardado ni menú de inicio todavía.
+- **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. Por ahora el juego arranca en **primera persona**; `F5` activa la tercera persona con el avatar.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
 - **Agua con volumen real**: el agua solo se dibuja donde existe. Un agujero seco ya no muestra agua aunque baje por debajo del nivel del mar; si el hueco conecta de verdad con el mar, el agua se drena hacia él, lo rellena y salpica.
 - **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y cortinas de gotas mientras un hueco se está inundando.
@@ -97,14 +98,14 @@ cargo build --release
 | Activar/desactivar vuelo | `F` |
 | Cambiar cámara (tercera/primera persona) | `F5` |
 | Invertir ejes del ratón (X/Y) | Menú → **INVERTIR X/Y** |
-| Excavar | Clic izquierdo |
-| Colocar materia / pieza / verter fluido | Clic derecho |
-| Rueda de herramientas (Pincel / Pared / Piso / Agua / Lava) | `G`, o clic en el inventario |
+| Excavar / talar arboles | Clic izquierdo |
+| Colocar materia / pieza / verter fluido / plantar arbol | Clic derecho |
+| Rueda de herramientas (Pincel / Pared / Piso / Arbol) | `G` |
 | Rotar la pieza 90° | `R` |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
 | Abrir/cerrar inventario | `E` |
 | Cambiar de espacio | Rueda del ratón |
-| Menú del mundo | `Tab` o `Esc` |
+| Menú de ajustes | `Tab` o `Esc` |
 | Depuración (coordenadas, chunks, objetivo) | `F3` |
 
 Al arrancar, el jugador está en **primera persona**; `F5` activa la tercera persona (con avatar). Todos los items son **infinitos** por ahora. Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
@@ -145,7 +146,9 @@ voxel-realms/
 - El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
 - La **lava de cubeta** reutiliza la simulación de fluidos con parámetros de viscosidad: menos iteraciones, menor caudal, mayor profundidad mínima y borde más opaco. Se dibuja con su material procedural incandescente.
 - Los **árboles** son una malla independiente por árbol (cilindros para tronco y ramas, elipsoides para el follaje), con culling por distancia. Al no formar parte del campo de densidad, no se ven como bolas voxelizadas.
-- La **rueda** de herramientas es un menú radial de 5 sectores; el ratón elige la herramienta y `G`/`Esc` lo cierran.
+- Al tocarse, las celdas de agua y lava se convierten en esferas de densidad de piedra/obsidiana, se elimina el fluido local y se marcan los chunks para remallar. La eleccion depende de la profundidad de la lava y de la posicion del contacto.
+- Los arboles se pueden talar con un raycast contra tronco/copa y volver a plantar con la herramienta Arbol; cada arbol conserva su propia malla.
+- La **rueda** de herramientas es un menú radial de 4 sectores (Pincel, Pared, Piso, Arbol); el ratón elige la herramienta y `G`/`Esc` lo cierran.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
@@ -161,7 +164,9 @@ voxel-realms/
 - Cubeta de agua y lava probadas: ambas caen y se extienden; la lava fluye más despacio y queda más espesa.
 - Árboles de malla con tronco, ramas y follaje revisados visualmente en el mundo plano.
 - Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **invertido por defecto en X e Y**; desmarca **INVERTIR X/Y** para el modo natural.
-- `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).
+- `cargo test --release`: 7 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón y tres de agua).
+- Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
+- Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.
 
 ## Licencia
 

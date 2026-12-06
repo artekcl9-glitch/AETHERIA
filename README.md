@@ -17,7 +17,9 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
 - **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Pared**, **Piso**, **Cubeta de agua** y **Cubeta de lava** en su propia fila. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada, se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
-- **Cubetas de agua y lava**: con clic derecho vierten una piscina animada en el suelo; el agua usa el shader de agua y la lava tiene un shader propio con vetas incandescentes.
+- **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
+- **Cubeta de lava**: vierte una piscina animada con shader propio de vetas incandescentes (por ahora sin flujo).
+- **Rueda de herramientas** (`G`): menú circular interactivo con Pincel, Pared, Piso, Agua y Lava; se elige con el ratón.
 - **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
 - **Pantalla de inventario** (`E` o `I`): los 10 espacios de materia en grande, con nombre, cantidad y selección con un clic, más la fila de herramientas **Pincel / Pared / Piso / Cubeta de agua / Cubeta de lava**.
@@ -30,7 +32,9 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 
 ![Piezas rectas: paredes y pisos](docs/piezas.png)
 
-![Cubetas de agua y lava](docs/fluidos.png)
+![Agua con física y lava](docs/fluidos.png)
+
+![Rueda de herramientas](docs/rueda.png)
 
 ![Menú de control del mundo](docs/menu-mundo.png)
 
@@ -88,18 +92,18 @@ cargo build --release
 | Bajar volando | `Ctrl` o `C` |
 | Correr | `Shift` |
 | Activar/desactivar vuelo | `F` |
-| Cambiar cámara (tercera/primera persona) | `V` |
+| Cambiar cámara (tercera/primera persona) | `F5` |
 | Excavar | Clic izquierdo |
 | Colocar materia / pieza / verter fluido | Clic derecho |
-| Cambiar herramienta (Pincel / Pared / Piso / Cubeta de agua / Cubeta de lava) | `G` o clic en el inventario |
+| Rueda de herramientas (Pincel / Pared / Piso / Agua / Lava) | `G`, o clic en el inventario |
 | Rotar la pieza 90° | `R` |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
-| Abrir/cerrar inventario | `E` o `I` |
+| Abrir/cerrar inventario | `E` |
 | Cambiar de espacio | Rueda del ratón |
 | Menú del mundo | `Tab` o `Esc` |
 | Depuración (coordenadas, chunks, objetivo) | `F3` |
 
-Al arrancar, el jugador está en **primera persona**; `V` activa la tercera persona (con avatar). Todos los items son **infinitos** por ahora. Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
+Al arrancar, el jugador está en **primera persona**; `F5` activa la tercera persona (con avatar). Todos los items son **infinitos** por ahora. Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
 
 ## Estructura del proyecto
 
@@ -134,10 +138,12 @@ voxel-realms/
 - El **modo plano** rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y los árboles se desactivan.
 - Las **piezas rectas** son cajas finas con giro de 90°. Se mallan con 6 caras y su collider se mantiene alineado a los ejes (AABB), por eso las paredes bloquean y los pisos sostienen al jugador sin simulación extra.
 - El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
-- Las **cubetas** crean una piscina local (disco + pared lateral). El agua reutiliza el material de agua; la lava usa un material propio con un patrón procedural incandescente y una pequeña ondulación en el vertex shader.
+- El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
+- La **lava de cubeta** usa un disco con pared lateral y un material propio procedural (por ahora estática).
+- La **rueda** de herramientas es un menú radial de 5 sectores; el ratón elige la herramienta y `G`/`Esc` lo cierran.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
-- La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
+- La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
 
 ## Validación realizada
 
@@ -146,7 +152,7 @@ voxel-realms/
 - Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo mundo plano, avatar en tercera persona, piezas rectas, menú, inventario y efectos de agua.
 - Corregida la orientación vertical del cielo: antes el eje Y del quad de pantalla estaba invertido y las nubes aparecían abajo; ahora el cénit y las nubes quedan arriba al mirar hacia arriba o al subir la cámara.
 - Inventario comprobado: 10 espacios de materia, con `0` mapeado al décimo, más las herramientas y cubetas separadas. Todos los contadores muestran `inf` en el modo de prueba.
-- Primera persona por defecto; tercera persona con avatar mediante `V`.
-- Cubetas de agua y lava probadas: piscina de agua con el shader de agua y piscina de lava con shader propio.
+- Primera persona por defecto; tercera persona con avatar mediante `F5`. La rueda de herramientas se abre con `G` y el inventario con `E`.
+- Cubeta de agua probada: el agua cae, se extiende, se asienta y se desvanece en el borde; la lava usa su shader propio.
 - Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
 - `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).

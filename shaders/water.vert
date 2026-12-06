@@ -9,11 +9,13 @@ attribute vec4 normal;
 uniform mat4 Model;
 uniform mat4 Projection;
 uniform float u_time;
+uniform float u_wave_scale;
 uniform vec3 u_camera_pos;
 
 varying vec3 v_world;
 varying vec2 v_uv;
 varying float v_dist;
+varying float v_alpha;
 
 float wave(vec2 p, float t) {
     return sin(p.x * 0.29 + t * 0.90) * 0.115
@@ -24,9 +26,10 @@ float wave(vec2 p, float t) {
 
 void main() {
     vec4 wp = Model * vec4(position, 1.0);
-    wp.y += wave(wp.xz, u_time);
+    wp.y += wave(wp.xz, u_time) * u_wave_scale;
     v_world = wp.xyz;
     v_uv = texcoord;
     v_dist = length(wp.xyz - u_camera_pos);
+    v_alpha = color0.a / 255.0;
     gl_Position = Projection * wp;
 }

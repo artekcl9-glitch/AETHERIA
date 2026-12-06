@@ -21,7 +21,8 @@ use macroquad::prelude::*;
 use inventory::{Inventory, Substance};
 use player::Player;
 use world::{
-    World, WorldParams, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SIZE, WORLD_X, WORLD_Z,
+    World, WorldParams, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SIZE, WORLD_X, WORLD_Y,
+    WORLD_Z,
 };
 
 /// Temporary development switch: always generate a flat plain, which is handy
@@ -187,6 +188,7 @@ fn load_materials() -> Materials {
                 UniformDesc::new("u_underwater", UniformType::Float1),
                 UniformDesc::new("u_exposure", UniformType::Float1),
                 UniformDesc::new("u_time", UniformType::Float1),
+                UniformDesc::new("u_wave_scale", UniformType::Float1),
             ],
             textures: vec![],
         },
@@ -676,16 +678,6 @@ impl BuildTool {
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            BuildTool::Sphere => BuildTool::Wall,
-            BuildTool::Wall => BuildTool::Floor,
-            BuildTool::Floor => BuildTool::Water,
-            BuildTool::Water => BuildTool::Lava,
-            BuildTool::Lava => BuildTool::Sphere,
-        }
-    }
-
     fn is_fluid(self) -> bool {
         matches!(self, BuildTool::Water | BuildTool::Lava)
     }
@@ -699,11 +691,361 @@ enum FluidKind {
 
 #[derive(Clone, Copy)]
 struct FluidPool {
-    kind: FluidKind,
     center: Vec3,
     surface_y: f32,
     radius: f32,
     depth: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Local heightfield water simulation (buckets)
+// ---------------------------------------------------------------------------
+
+const SIM_N: usize = 96;
+const SIM_CELL: f32 = 0.25;
+const SIM_MIN: f32 = 0.060;
+
+struct WaterSim {
+    ox: f32,
+    oz: f32,
+    depth: Vec<f32>,
+    floor: Vec<f32>,
+    active: Vec<bool>,
+    mesh: Mesh,
+    dirty: bool,
+}
+
+impl WaterSim {
+    fn new(target: Vec3, texture: &Texture2D) -> Self {
+        let span = SIM_N as f32 * SIM_CELL;
+        let ox = (target.x - span * 0.5).clamp(0.0, WORLD_X as f32 - span);
+        let oz = (target.z - span * 0.5).clamp(0.0, WORLD_Z as f32 - span);
+        let mut sim = Self {
+            ox,
+            oz,
+            depth: vec![0.0; SIM_N * SIM_N],
+            floor: vec![f32::NAN; SIM_N * SIM_N],
+            active: vec![false; SIM_N * SIM_N],
+            mesh: Mesh {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                texture: Some(texture.clone()),
+            },
+            dirty: true,
+        };
+        sim.add_water(target);
+        sim
+    }
+
+    fn contains(&self, p: Vec3) -> bool {
+        let span = SIM_N as f32 * SIM_CELL;
+        p.x >= self.ox + 0.5
+            && p.z >= self.oz + 0.5
+            && p.x <= self.ox + span - 0.5
+            && p.z <= self.oz + span - 0.5
+    }
+
+    fn add_water(&mut self, target: Vec3) {
+        let r = 1.45f32;
+        let volume = 0.55f32;
+        for z in 0..SIM_N {
+            for x in 0..SIM_N {
+                let cx = self.ox + (x as f32 + 0.5) * SIM_CELL;
+                let cz = self.oz + (z as f32 + 0.5) * SIM_CELL;
+                let d2 = (cx - target.x).powi(2) + (cz - target.z).powi(2);
+                if d2 <= r * r {
+                    let i = z * SIM_N + x;
+                    self.depth[i] += volume;
+                    self.active[i] = true;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn ensure_floor(&mut self, world: &World, i: usize) {
+        if !self.floor[i].is_nan() {
+            return;
+        }
+        let x = i % SIM_N;
+        let z = i / SIM_N;
+        let wx = self.ox + (x as f32 + 0.5) * SIM_CELL;
+        let wz = self.oz + (z as f32 + 0.5) * SIM_CELL;
+        let step = 0.5f32;
+        let mut y = WORLD_Y as f32 - 2.0;
+        let mut solid = None;
+        while y > 0.5 {
+            if world.density_at(vec3(wx, y, wz)) > 0.0 {
+                solid = Some(y);
+                break;
+            }
+            y -= step;
+        }
+        if let Some(mut lo) = solid {
+            let mut hi = (lo + step).min(WORLD_Y as f32 - 1.0);
+            for _ in 0..7 {
+                let mid = (lo + hi) * 0.5;
+                if world.density_at(vec3(wx, mid, wz)) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            self.floor[i] = hi + 0.02;
+        } else {
+            self.floor[i] = 1.0;
+        }
+    }
+
+    fn invalidate(&mut self, min: Vec3, max: Vec3) {
+        let span = SIM_N as f32 * SIM_CELL;
+        if max.x < self.ox
+            || min.x > self.ox + span
+            || max.z < self.oz
+            || min.z > self.oz + span
+        {
+            return;
+        }
+        let x0 = (((min.x - self.ox) / SIM_CELL).floor() as i32 - 2).max(0) as usize;
+        let x1 = (((max.x - self.ox) / SIM_CELL).ceil() as i32 + 2)
+            .min(SIM_N as i32 - 1) as usize;
+        let z0 = (((min.z - self.oz) / SIM_CELL).floor() as i32 - 2).max(0) as usize;
+        let z1 = (((max.z - self.oz) / SIM_CELL).ceil() as i32 + 2)
+            .min(SIM_N as i32 - 1) as usize;
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let i = z * SIM_N + x;
+                self.floor[i] = f32::NAN;
+                if self.depth[i] > 0.0 {
+                    self.active[i] = true;
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn step(&mut self, world: &World, texture: &Texture2D, dt: f32) {
+        let iters = (dt * 30.0).clamp(1.0, 3.0) as usize;
+        let mut any = false;
+        for _ in 0..iters {
+            let mut changed = false;
+            for i in 0..SIM_N * SIM_N {
+                if !self.active[i] || self.depth[i] <= SIM_MIN {
+                    continue;
+                }
+                self.ensure_floor(world, i);
+                let x = i % SIM_N;
+                let z = i / SIM_N;
+                let surf = self.floor[i] + self.depth[i];
+                let mut budget = self.depth[i] * 0.55;
+                let neighbours = [
+                    (x.wrapping_sub(1), z, x > 0),
+                    (x + 1, z, x + 1 < SIM_N),
+                    (x, z.wrapping_sub(1), z > 0),
+                    (x, z + 1, z + 1 < SIM_N),
+                ];
+                for (nx, nz, ok) in neighbours {
+                    if !ok || budget <= 0.0 {
+                        continue;
+                    }
+                    let ni = nz * SIM_N + nx;
+                    self.ensure_floor(world, ni);
+                    let ns = self.floor[ni] + self.depth[ni];
+                    let diff = surf - ns;
+                    if diff <= 0.008 {
+                        continue;
+                    }
+                    let flow = (diff * 0.36)
+                        .min(self.depth[i] * 0.30)
+                        .min(budget)
+                        .min(0.22);
+                    if flow <= 0.0002 {
+                        continue;
+                    }
+                    self.depth[i] -= flow;
+                    self.depth[ni] += flow;
+                    self.active[ni] = true;
+                    budget -= flow;
+                    changed = true;
+                    any = true;
+                }
+                if self.depth[i] < SIM_MIN * 0.5 {
+                    self.active[i] = false;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if any || self.dirty {
+            self.rebuild_mesh(texture);
+            self.dirty = false;
+        }
+    }
+
+    fn rebuild_mesh(&mut self, texture: &Texture2D) {
+        let n = SIM_N;
+        let stride = n + 1;
+        let mut sum = vec![0.0f32; stride * stride];
+        let mut count = vec![0u32; stride * stride];
+        for z in 0..n {
+            for x in 0..n {
+                let i = z * n + x;
+                if self.depth[i] <= 0.004 {
+                    continue;
+                }
+                let s = self.floor[i] + self.depth[i];
+                for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let ci = (z + dz) * stride + (x + dx);
+                    sum[ci] += s;
+                    count[ci] += 1;
+                }
+            }
+        }
+        let corner = |x: usize, z: usize| -> f32 {
+            let ci = z * stride + x;
+            if count[ci] == 0 {
+                0.0
+            } else {
+                sum[ci] / count[ci] as f32
+            }
+        };
+        // Distance from each corner to the nearest dry cell, used to fade the
+        // water film out instead of ending in a hard 25 cm staircase.
+        let mut cedge = vec![3.0f32; stride * stride];
+        for z in 0..=n {
+            for x in 0..=n {
+                let mut md = 3.0f32;
+                for dz in -2i32..=1 {
+                    for dx in -2i32..=1 {
+                        let cx = x as i32 + dx;
+                        let cz = z as i32 + dz;
+                        if cx < 0
+                            || cz < 0
+                            || cx >= n as i32
+                            || cz >= n as i32
+                            || self.depth[cz as usize * n + cx as usize] <= 0.004
+                        {
+                            let ddx = (cx as f32 + 0.5) - x as f32;
+                            let ddz = (cz as f32 + 0.5) - z as f32;
+                            md = md.min((ddx * ddx + ddz * ddz).sqrt());
+                        }
+                    }
+                }
+                cedge[z * stride + x] = md;
+            }
+        }
+        let calpha = |x: usize, z: usize| -> u8 {
+            (((cedge[z * stride + x] - 0.35) / 1.5).clamp(0.0, 1.0) * 255.0)
+                as u8
+        };
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut indices: Vec<u16> = Vec::new();
+        let color = [150, 205, 215, 255];
+        for z in 0..n {
+            for x in 0..n {
+                let i = z * n + x;
+                if self.depth[i] <= 0.004 {
+                    continue;
+                }
+                let x0 = self.ox + x as f32 * SIM_CELL;
+                let x1 = x0 + SIM_CELL;
+                let z0 = self.oz + z as f32 * SIM_CELL;
+                let z1 = z0 + SIM_CELL;
+                let s00 = corner(x, z);
+                let s10 = corner(x + 1, z);
+                let s01 = corner(x, z + 1);
+                let s11 = corner(x + 1, z + 1);
+                let a00 = calpha(x, z);
+                let a10 = calpha(x + 1, z);
+                let a01 = calpha(x, z + 1);
+                let a11 = calpha(x + 1, z + 1);
+                let start = vertices.len();
+                add_quad(
+                    &mut vertices,
+                    &mut indices,
+                    [
+                        vec3(x0, s00, z0),
+                        vec3(x1, s10, z0),
+                        vec3(x1, s11, z1),
+                        vec3(x0, s01, z1),
+                    ],
+                    vec3(0.0, 1.0, 0.0),
+                    color,
+                    0.0,
+                );
+                if vertices.len() >= start + 4 {
+                    for (k, a) in [a00, a10, a11, a01].iter().enumerate() {
+                        vertices[start + k].color[3] = *a;
+                    }
+                }
+                // A thin film does not need a dark side wall.
+                if self.depth[i] <= 0.10 {
+                    continue;
+                }
+                let bottom = self.floor[i] - 0.30;
+                let neighbours = [
+                    (x.wrapping_sub(1), z, x > 0, vec3(-1.0, 0.0, 0.0)),
+                    (x + 1, z, x + 1 < n, vec3(1.0, 0.0, 0.0)),
+                    (x, z.wrapping_sub(1), z > 0, vec3(0.0, 0.0, -1.0)),
+                    (x, z + 1, z + 1 < n, vec3(0.0, 0.0, 1.0)),
+                ];
+                for (nx, nz, ok, normal) in neighbours {
+                    let wet = ok && self.depth[nz * n + nx] > 0.004;
+                    if wet {
+                        continue;
+                    }
+                    let q = match (nx, nz) {
+                        (_, _) if normal.x < 0.0 => [
+                            vec3(x0, s00, z0),
+                            vec3(x0, bottom, z0),
+                            vec3(x0, bottom, z1),
+                            vec3(x0, s01, z1),
+                        ],
+                        (_, _) if normal.x > 0.0 => [
+                            vec3(x1, s10, z0),
+                            vec3(x1, s11, z1),
+                            vec3(x1, bottom, z1),
+                            vec3(x1, bottom, z0),
+                        ],
+                        (_, _) if normal.z < 0.0 => [
+                            vec3(x0, s00, z0),
+                            vec3(x1, s10, z0),
+                            vec3(x1, bottom, z0),
+                            vec3(x0, bottom, z0),
+                        ],
+                        _ => [
+                            vec3(x0, s01, z1),
+                            vec3(x0, bottom, z1),
+                            vec3(x1, bottom, z1),
+                            vec3(x1, s11, z1),
+                        ],
+                    };
+                    let side_alpha = if normal.x < 0.0 {
+                        [a00, 0, 0, a01]
+                    } else if normal.x > 0.0 {
+                        [a10, a11, 0, 0]
+                    } else if normal.z < 0.0 {
+                        [a00, a10, 0, 0]
+                    } else {
+                        [a01, 0, 0, a11]
+                    };
+                    let start = vertices.len();
+                    add_quad(&mut vertices, &mut indices, q, normal, color, 0.0);
+                    if vertices.len() >= start + 4 {
+                        for (k, a) in side_alpha.iter().enumerate() {
+                            vertices[start + k].color[3] = *a;
+                        }
+                    }
+                }
+            }
+        }
+        self.mesh = Mesh {
+            vertices,
+            indices,
+            texture: Some(texture.clone()),
+        };
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1002,9 +1344,10 @@ struct Game {
     piece_rotation: i32,
     structures: Vec<Structure>,
     structure_mesh: Mesh,
-    fluid_water_mesh: Mesh,
     fluid_lava_mesh: Mesh,
     fluids: Vec<FluidPool>,
+    water_sims: Vec<WaterSim>,
+    wheel_open: bool,
     third_person: bool,
 
     screenshot: Option<String>,
@@ -1110,17 +1453,14 @@ impl Game {
                 indices: Vec::new(),
                 texture: Some(texture.clone()),
             },
-            fluid_water_mesh: Mesh {
-                vertices: Vec::new(),
-                indices: Vec::new(),
-                texture: Some(texture.clone()),
-            },
             fluid_lava_mesh: Mesh {
                 vertices: Vec::new(),
                 indices: Vec::new(),
                 texture: Some(texture.clone()),
             },
             fluids: Vec::new(),
+            water_sims: Vec::new(),
+            wheel_open: false,
             third_person: start_third_person,
             screenshot,
             screenshot_frame,
@@ -1152,6 +1492,204 @@ impl Game {
         show_mouse(free_mouse);
         set_cursor_grab(!free_mouse);
         self.ui.hover = false;
+    }
+
+    fn set_wheel(&mut self, open: bool) {
+        if self.wheel_open == open {
+            return;
+        }
+        self.wheel_open = open;
+        self.ignore_look = true;
+        self.hit = None;
+        let free_mouse = open || self.menu_open || self.inventory_open;
+        show_mouse(free_mouse);
+        set_cursor_grab(!free_mouse);
+    }
+
+    fn draw_wheel(&mut self) {
+        let sw = screen_width();
+        let sh = screen_height();
+        let (mx, my) = mouse_position();
+        let center = vec2(sw * 0.5, sh * 0.5 - 12.0);
+        let outer = 205.0f32.min(sh * 0.30);
+        let inner = outer * 0.42;
+        let tools = [
+            BuildTool::Sphere,
+            BuildTool::Wall,
+            BuildTool::Floor,
+            BuildTool::Water,
+            BuildTool::Lava,
+        ];
+        let n = tools.len();
+        let tau = std::f32::consts::TAU;
+        let sector = tau / n as f32;
+        let d = vec2(mx, my) - center;
+        let radius = d.length();
+        let mut hovered: Option<usize> = None;
+        if radius > inner && radius < outer {
+            let rel = (d.y.atan2(d.x) + std::f32::consts::FRAC_PI_2).rem_euclid(tau);
+            hovered = Some(((rel / sector).floor() as usize).min(n - 1));
+        }
+
+        draw_rectangle(0.0, 0.0, sw, sh, Color::new(0.008, 0.012, 0.018, 0.42));
+        draw_circle(
+            center.x,
+            center.y,
+            outer + 12.0,
+            Color::new(0.02, 0.03, 0.04, 0.70),
+        );
+
+        for k in 0..n {
+            let mid = -std::f32::consts::FRAC_PI_2 + k as f32 * sector;
+            let a0 = mid - sector * 0.5;
+            let a1 = mid + sector * 0.5;
+            let active = self.build_tool == tools[k];
+            let hover = hovered == Some(k);
+            let fill = if active {
+                Color::new(0.52, 0.40, 0.16, 0.92)
+            } else if hover {
+                Color::new(0.26, 0.25, 0.20, 0.90)
+            } else {
+                Color::new(0.065, 0.078, 0.092, 0.86)
+            };
+            let steps = 14;
+            for s in 0..steps {
+                let aa = a0 + (a1 - a0) * s as f32 / steps as f32;
+                let bb = a0 + (a1 - a0) * (s + 1) as f32 / steps as f32;
+                draw_triangle(
+                    center,
+                    center + vec2(aa.cos(), aa.sin()) * outer,
+                    center + vec2(bb.cos(), bb.sin()) * outer,
+                    fill,
+                );
+            }
+            let edge = if active {
+                Color::new(0.98, 0.80, 0.40, 1.0)
+            } else if hover {
+                Color::new(0.86, 0.76, 0.52, 0.95)
+            } else {
+                Color::new(0.38, 0.42, 0.42, 0.75)
+            };
+            for a in [a0, a1] {
+                draw_line(
+                    center.x + a.cos() * inner,
+                    center.y + a.sin() * inner,
+                    center.x + a.cos() * outer,
+                    center.y + a.sin() * outer,
+                    1.4,
+                    edge,
+                );
+            }
+            let label = match tools[k] {
+                BuildTool::Sphere => "Pincel",
+                BuildTool::Wall => "Pared",
+                BuildTool::Floor => "Piso",
+                BuildTool::Water => "Agua",
+                BuildTool::Lava => "Lava",
+            };
+            let label_r = (inner + outer) * 0.5;
+            let lx = center.x + mid.cos() * label_r;
+            let ly = center.y + mid.sin() * label_r;
+            let dims = measure_text(label, None, 17, 1.0);
+            ui::shadow_text(
+                label,
+                lx - dims.width * 0.5,
+                ly + 6.0,
+                17.0,
+                if active || hover {
+                    Color::new(0.98, 0.92, 0.74, 1.0)
+                } else {
+                    Color::new(0.72, 0.78, 0.76, 0.95)
+                },
+            );
+            let icon_c = center + vec2(mid.cos(), mid.sin()) * (label_r - 34.0);
+            match tools[k] {
+                BuildTool::Sphere => {
+                    draw_circle(icon_c.x, icon_c.y, 9.0, Color::new(0.78, 0.66, 0.48, 1.0));
+                }
+                BuildTool::Wall => {
+                    draw_rectangle(icon_c.x - 6.0, icon_c.y - 11.0, 12.0, 22.0, Color::new(0.72, 0.68, 0.58, 1.0));
+                }
+                BuildTool::Floor => {
+                    draw_triangle(
+                        vec2(icon_c.x - 12.0, icon_c.y + 3.0),
+                        vec2(icon_c.x - 2.0, icon_c.y - 8.0),
+                        vec2(icon_c.x + 12.0, icon_c.y + 1.0),
+                        Color::new(0.72, 0.68, 0.58, 1.0),
+                    );
+                    draw_triangle(
+                        vec2(icon_c.x - 12.0, icon_c.y + 3.0),
+                        vec2(icon_c.x + 12.0, icon_c.y + 1.0),
+                        vec2(icon_c.x + 2.0, icon_c.y + 10.0),
+                        Color::new(0.58, 0.54, 0.46, 1.0),
+                    );
+                }
+                BuildTool::Water => {
+                    draw_circle(icon_c.x, icon_c.y, 10.0, Color::new(0.28, 0.66, 0.96, 1.0));
+                }
+                BuildTool::Lava => {
+                    draw_circle(icon_c.x, icon_c.y, 10.0, Color::new(1.0, 0.36, 0.06, 1.0));
+                }
+            }
+        }
+
+        draw_circle(center.x, center.y, inner - 3.0, ui::PANEL_BG);
+        draw_circle_lines(
+            center.x,
+            center.y,
+            inner - 3.0,
+            1.6,
+            Color::new(0.78, 0.67, 0.43, 0.75),
+        );
+        let shown = hovered.map(|k| tools[k]).unwrap_or(self.build_tool);
+        ui::centered_text(
+            "HERRAMIENTA",
+            center.y - 34.0,
+            13.0,
+            Color::new(0.58, 0.64, 0.62, 0.95),
+        );
+        let name = shown.label();
+        let nd = measure_text(name, None, 20, 1.0);
+        draw_text(
+            name,
+            center.x - nd.width * 0.5,
+            center.y + 2.0,
+            20.0,
+            Color::new(0.98, 0.90, 0.70, 1.0),
+        );
+        let instr_y = center.y + outer + 30.0;
+        draw_rectangle(
+            center.x - 170.0,
+            instr_y - 16.0,
+            340.0,
+            24.0,
+            Color::new(0.02, 0.03, 0.04, 0.68),
+        );
+        ui::centered_text(
+            "Clic para elegir   -   G / Esc cerrar",
+            instr_y,
+            13.0,
+            Color::new(0.72, 0.78, 0.76, 0.98),
+        );
+
+        draw_circle(mx, my, 3.2, Color::new(0.98, 0.92, 0.74, 0.95));
+        draw_circle_lines(
+            mx,
+            my,
+            8.0,
+            1.2,
+            Color::new(0.98, 0.80, 0.40, 0.75),
+        );
+
+        if is_mouse_button_pressed(MouseButton::Right) {
+            self.set_wheel(false);
+        } else if is_mouse_button_pressed(MouseButton::Left) {
+            if let Some(k) = hovered {
+                self.build_tool = tools[k];
+                self.notify(format!("Herramienta: {}", self.build_tool.label()));
+                self.set_wheel(false);
+            }
+        }
     }
 
     fn notify(&mut self, text: impl Into<String>) {
@@ -1419,53 +1957,61 @@ impl Game {
     }
 
     fn place_fluid(&mut self, hit: &world::RayHit, kind: FluidKind) {
+        if kind == FluidKind::Water {
+            self.place_water(hit);
+            return;
+        }
         let (center, surface_y, radius) = self.fluid_surface(hit);
-        // Replace a pool of the same liquid in the same spot instead of
-        // stacking dozens of discs.
+        // Replace a lava pool in the same spot instead of stacking discs.
         self.fluids.retain(|p| {
-            !(p.kind == kind
-                && (p.center.x - center.x).abs() < 0.55
+            !((p.center.x - center.x).abs() < 0.55
                 && (p.center.z - center.z).abs() < 0.55)
         });
         self.fluids.push(FluidPool {
-            kind,
             center,
             surface_y,
             radius,
             depth: 0.45,
         });
         self.rebuild_fluids();
-        if kind == FluidKind::Water {
-            self.spawn_splash(
-                vec3(center.x, surface_y + 0.05, center.z),
-                20,
-                2.4,
-                false,
-            );
-        }
-        self.notify(match kind {
-            FluidKind::Water => "Cubeta de agua vertida",
-            FluidKind::Lava => "Cubeta de lava vertida",
-        });
+        self.notify("Cubeta de lava vertida");
         self.place_cooldown = 0.25;
     }
 
+    fn place_water(&mut self, hit: &world::RayHit) {
+        let target = hit.point;
+        if let Some(sim) = self
+            .water_sims
+            .iter_mut()
+            .find(|sim| sim.contains(target))
+        {
+            sim.add_water(target);
+        } else {
+            self.water_sims
+                .push(WaterSim::new(target, &self.texture));
+        }
+        self.spawn_splash(
+            vec3(target.x, target.y + 0.45, target.z),
+            24,
+            2.4,
+            false,
+        );
+        self.notify("Cubeta de agua vertida");
+        self.place_cooldown = 0.25;
+    }
+
+    fn update_water_sims(&mut self, dt: f32) {
+        for sim in &mut self.water_sims {
+            sim.step(&self.world, &self.texture, dt);
+        }
+    }
+
     fn rebuild_fluids(&mut self) {
-        let mut wv: Vec<Vertex> = Vec::new();
-        let mut wi: Vec<u16> = Vec::new();
         let mut lv: Vec<Vertex> = Vec::new();
         let mut li: Vec<u16> = Vec::new();
         for p in &self.fluids {
-            match p.kind {
-                FluidKind::Water => push_fluid_pool(&mut wv, &mut wi, p, false),
-                FluidKind::Lava => push_fluid_pool(&mut lv, &mut li, p, true),
-            }
+            push_fluid_pool(&mut lv, &mut li, p, true);
         }
-        self.fluid_water_mesh = Mesh {
-            vertices: wv,
-            indices: wi,
-            texture: Some(self.texture.clone()),
-        };
         self.fluid_lava_mesh = Mesh {
             vertices: lv,
             indices: li,
@@ -1748,6 +2294,9 @@ impl Game {
                 self.set_inventory(true);
             }
         }
+        if std::env::var("AETHERIA_WHEEL").is_ok() && self.frame == 14 {
+            self.set_wheel(true);
+        }
         // Validation helper: drop a few rotatable pieces in front of the player.
         if std::env::var("AETHERIA_BUILD").is_ok() && self.frame == 8 {
             let p = self.player.pos;
@@ -1851,28 +2400,40 @@ impl Game {
             }
         }
 
-        if !self.menu_open && !self.inventory_open {
+        if !self.menu_open && !self.inventory_open && !self.wheel_open {
             settings.time_hours =
                 (settings.time_hours + settings.time_speed * dt).rem_euclid(24.0);
         }
 
-        if is_key_pressed(KeyCode::E) || is_key_pressed(KeyCode::I) {
-            if self.menu_open {
-                self.set_menu(false);
-            }
-            self.set_inventory(!self.inventory_open);
+        if is_key_pressed(KeyCode::G)
+            && !self.menu_open
+            && !self.inventory_open
+        {
+            self.set_wheel(!self.wheel_open);
         }
-        if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::Escape) {
-            if self.inventory_open {
-                self.set_inventory(false);
-            } else {
-                self.set_menu(!self.menu_open);
+        if self.wheel_open {
+            if is_key_pressed(KeyCode::Escape) || is_key_pressed(KeyCode::Tab) {
+                self.set_wheel(false);
+            }
+        } else {
+            if is_key_pressed(KeyCode::E) {
+                if self.menu_open {
+                    self.set_menu(false);
+                }
+                self.set_inventory(!self.inventory_open);
+            }
+            if is_key_pressed(KeyCode::Tab) || is_key_pressed(KeyCode::Escape) {
+                if self.inventory_open {
+                    self.set_inventory(false);
+                } else {
+                    self.set_menu(!self.menu_open);
+                }
             }
         }
         if is_key_pressed(KeyCode::F3) {
             settings.show_debug = !settings.show_debug;
         }
-        if is_key_pressed(KeyCode::V) {
+        if is_key_pressed(KeyCode::F5) {
             self.third_person = !self.third_person;
             self.notify(if self.third_person {
                 "Camara en tercera persona"
@@ -1881,7 +2442,7 @@ impl Game {
             });
         }
 
-        if self.menu_open || self.inventory_open {
+        if self.menu_open || self.inventory_open || self.wheel_open {
             self.hit = None;
         } else {
             self.update_play(dt, settings, inventory, texture);
@@ -1889,11 +2450,15 @@ impl Game {
 
         self.stream_meshes(settings);
         self.update_water_fx(dt);
+        self.update_water_sims(dt);
 
         self.draw_scene(settings, materials);
         self.draw_hud(settings, inventory);
         if self.inventory_open {
             self.draw_inventory(inventory);
+        }
+        if self.wheel_open {
+            self.draw_wheel();
         }
 
         let mut regen = false;
@@ -1957,10 +2522,6 @@ impl Game {
             } else {
                 "Vuelo desactivado"
             });
-        }
-        if is_key_pressed(KeyCode::G) {
-            self.build_tool = self.build_tool.next();
-            self.notify(format!("Modo de construccion: {}", self.build_tool.label()));
         }
         if is_key_pressed(KeyCode::R) {
             self.piece_rotation = (self.piece_rotation + 1) % 4;
@@ -2150,6 +2711,9 @@ impl Game {
     }
 
     fn mark_dirty(&mut self, min: Vec3, max: Vec3) {
+        for sim in &mut self.water_sims {
+            sim.invalidate(min, max);
+        }
         let c0 = (min / CHUNK_SIZE as f32).floor().as_ivec3() - ivec3(1, 1, 1);
         let c1 = (max / CHUNK_SIZE as f32).floor().as_ivec3() + ivec3(1, 1, 1);
         for y in c0.y.max(0)..=c1.y.min(CHUNKS_Y - 1) {
@@ -2359,11 +2923,15 @@ impl Game {
                 .set_uniform("u_underwater", if sky.underwater { 1.0f32 } else { 0.0f32 });
             materials.water.set_uniform("u_exposure", settings.exposure);
             materials.water.set_uniform("u_time", self.elapsed);
+            materials.water.set_uniform("u_wave_scale", 1.0f32);
             if !self.water_mesh.vertices.is_empty() {
                 draw_mesh(&self.water_mesh);
             }
-            if !self.fluid_water_mesh.vertices.is_empty() {
-                draw_mesh(&self.fluid_water_mesh);
+            materials.water.set_uniform("u_wave_scale", 0.08f32);
+            for sim in &self.water_sims {
+                if !sim.mesh.vertices.is_empty() {
+                    draw_mesh(&sim.mesh);
+                }
             }
         }
 
@@ -2417,7 +2985,7 @@ impl Game {
         let sh = screen_height();
 
         // Crosshair.
-        if !self.menu_open && !self.inventory_open {
+        if !self.menu_open && !self.inventory_open && !self.wheel_open {
             let cx = sw * 0.5;
             let cy = sh * 0.5;
             let col = Color::new(0.96, 0.94, 0.86, 0.85);
@@ -2493,7 +3061,7 @@ impl Game {
             Color::new(0.62, 0.70, 0.69, 0.85),
         );
         ui::right_text(
-            "V camara   |   G construir   |   R rotar",
+            "F5 camara   |   G rueda de herramientas   |   R rotar",
             sw - 22.0,
             82.0,
             14.0,
@@ -2597,14 +3165,14 @@ impl Game {
         let selected = inventory.selected_stack();
         let mode = match self.build_tool {
             BuildTool::Sphere => {
-                "Modo Pincel   |   G cambiar de herramienta".to_owned()
+                "Modo Pincel   |   G rueda de herramientas".to_owned()
             }
             BuildTool::Water | BuildTool::Lava => format!(
-                "Modo {}   |   clic derecho para verter   |   G cambiar",
+                "Modo {}   |   clic derecho para verter   |   G rueda",
                 self.build_tool.label()
             ),
             BuildTool::Wall | BuildTool::Floor => format!(
-                "Modo {} de {}  {} grados   |   G cambiar   |   R rotar",
+                "Modo {} de {}  {} grados   |   G rueda   |   R rotar",
                 self.build_tool.label(),
                 selected.substance.name(),
                 self.piece_rotation * 90
@@ -2662,7 +3230,7 @@ impl Game {
 
         // Controls hint (bottom-left).
         ui::shadow_text(
-            "WASD | ESPACIO | G construir | R rotar | V camara | 1-9 y 0 inventario",
+            "WASD | ESPACIO | G rueda | R rotar | F5 camara | E inventario | 1-9 y 0",
             20.0,
             sh - 20.0,
             13.0,
@@ -2681,9 +3249,6 @@ impl Game {
         let py = (sh - panel_h) * 0.5;
         ui::panel(Rect::new(px, py, panel_w, panel_h));
 
-        if is_key_pressed(KeyCode::G) {
-            self.build_tool = self.build_tool.next();
-        }
         if is_key_pressed(KeyCode::R) {
             self.piece_rotation = (self.piece_rotation + 1) % 4;
         }
@@ -3008,7 +3573,7 @@ impl Game {
             Color::new(0.64, 0.70, 0.66, 0.92),
         );
         ui::text_at(
-            "E / I / ESC vuelve   -   1..9 y 0 eligen materia   -   G cambia herramienta",
+            "E / ESC vuelve   -   1..9 y 0 eligen materia   -   G abre la rueda en el juego",
             px + 40.0,
             py + panel_h - 16.0,
             14.0,

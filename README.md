@@ -4,6 +4,8 @@ Un videojuego de exploración, excavación y construcción en **Rust**, inspirad
 
 Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio binario** (no hace falta descargar texturas ni assets): cielo procedural con nubes, sol, luna y estrellas; terreno con iluminación, niebla atmosférica y grano procedural; agua animada con reflexión y espuma.
 
+El terreno sigue siendo orgánico, pero para **construir casas** hay herramientas de bloque de 1 m, tejado inclinado y paredes/pisos rectos, con madera de tablones y uniones limpias.
+
 ![Vista del mundo natural](docs/mundo-dia.png)
 
 > **Mundo natural por defecto.** El modo plano sigue disponible como opción de
@@ -15,24 +17,28 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
-- **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia seccion. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada, se giran en pasos de 90° con `R`, tienen vista previa y colisión.
+- **Construcción precisa**: **Bloque** (`B`) coloca cubos de 1 m alineados a una rejilla de medio metro; **Tejado** (`T`) coloca una cuña inclinada que se gira con `R` para hacer tejados a dos aguas, rampas y escaleras. **Pared** y **Piso** siguen disponibles para piezas grandes de 4 m. Clic izquierdo retira una pieza y devuelve su materia.
+- **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Bloque**, **Tejado**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia sección. Usan la materia seleccionada, tienen vista previa y colisión.
 - **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
 - **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes.
 - **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** y **obsidiana** (mezcla según profundidad de lava y posición), y los fluidos se retiran de ese punto.
 - **Árboles realistas y talables**: troncos, ramas y racimos de hojas modelados con mallas suaves de más polígonos. Se pueden **minar con clic izquierdo** para obtener Madera/Hojas y **plantar** con la herramienta Arbol y clic derecho.
-- **Más polígonos y detalle**: el terreno subdivide aproximadamente un 66% de sus triángulos para suavizar siluetas e iluminación; los árboles usan más segmentos y la madera tiene veta procedural.
-- **Pincel restringido**: Madera y Hojas no se colocan con el pincel esférico (quedaban como bolas raras). Se construyen con Pared/Piso o se plantan como árbol.
+- **Más polígonos y detalle**: el terreno subdivide aproximadamente un 66% de sus triángulos para suavizar siluetas e iluminación; los árboles usan más segmentos.
+- **Madera de tablones**: las piezas de madera usan un material propio con tablas horizontales, juntas oscuras, veta y tono por tabla. No es una textura externa: se calcula en el shader con la posición del mundo.
+- **Pincel restringido**: Madera y Hojas no se colocan con el pincel esférico (quedaban como bolas raras). Se construyen con Bloque/Tejado/Pared/Piso o se plantan como árbol.
 - **Agua sin mosaico**: las ondulaciones usan ruido continuo, no una rejilla de hashes; las láminas grandes ya no muestran cuadros.
-- **Rueda de herramientas** (`G`): menú circular interactivo con Pincel, Pared, Piso y Arbol. Las cubetas de agua/lava quedan solo en el inventario.
+- **Rueda de herramientas** (`G`): menú circular de 6 sectores con Pincel, Bloque, Tejado, Pared, Piso y Arbol. Las cubetas de agua/lava quedan solo en el inventario.
 - **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
-- **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, más la seccion de herramientas **Pincel / Pared / Piso / Arbol / Cubeta de agua / Cubeta de lava**, con tarjetas y contadores.
+- **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, más la sección de herramientas **Pincel / Bloque / Tejado / Pared / Piso / Arbol / Cubeta de agua / Cubeta de lava**, con tarjetas y contadores.
 - **Menú de ajustes** (`Tab` / `Esc`): panel con pestañas **MUNDO**, **GRAFICOS** y **JUEGO**, secciones, tarjetas y controles agrupados; sin guardado ni menú de inicio todavía.
 - **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. Por ahora el juego arranca en **primera persona**; `F5` activa la tercera persona con el avatar.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
 - **Agua con volumen real**: el agua solo se dibuja donde existe. Un agujero seco ya no muestra agua aunque baje por debajo del nivel del mar; si el hueco conecta de verdad con el mar, el agua se drena hacia él, lo rellena y salpica.
 - **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y cortinas de gotas mientras un hueco se está inundando.
 - Interfaz en español, con hotbar, brújula de estado, mensajes y modo depuración (`F3`).
+
+![Casa de madera construida con bloques y tejado](docs/casa.png)
 
 ![Piezas rectas: paredes y pisos](docs/piezas.png)
 
@@ -100,10 +106,13 @@ cargo build --release
 | Activar/desactivar vuelo | `F` |
 | Cambiar cámara (tercera/primera persona) | `F5` |
 | Invertir ejes del ratón (X/Y) | Menú → **INVERTIR X/Y** |
-| Excavar / talar arboles | Clic izquierdo |
+| Excavar / talar arboles / retirar una pieza construida | Clic izquierdo |
 | Colocar materia / pieza / verter fluido / plantar arbol | Clic derecho |
-| Rueda de herramientas (Pincel / Pared / Piso / Arbol) | `G` |
-| Rotar la pieza 90° | `R` |
+| Herramienta Bloque (cubo de 1 m) | `B` |
+| Herramienta Tejado (cuña inclinada) | `T` |
+| Herramienta Pincel (esfera de materia) | `V` |
+| Rueda de herramientas (Pincel / Bloque / Tejado / Pared / Piso / Arbol) | `G` |
+| Rotar la pieza 90° / orientar la pendiente | `R` |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
 | Abrir/cerrar inventario | `E` |
 | Cambiar de espacio | Rueda del ratón |
@@ -153,7 +162,9 @@ voxel-realms/
 - El mallado del terreno subdivide 2 de cada 3 triángulos por su arista más larga, interpolando posición, normal y color. Eso añade ~66% de polígonos sin cambiar la forma.
 - Madera y Hojas tienen `can_brush = false`: el pincel esférico no las coloca; se usan en piezas rectas o en árboles.
 - El shader de madera añade veta vertical procedural; los troncos usan cilindros de 14 lados y el follaje elipsoides de 12×20.
-- La **rueda** de herramientas es un menú radial de 4 sectores (Pincel, Pared, Piso, Arbol); el ratón elige la herramienta y `G`/`Esc` lo cierran.
+- La **rueda** de herramientas es un menú radial de 6 sectores (Pincel, Bloque, Tejado, Pared, Piso, Arbol); el ratón elige la herramienta y `G`/`Esc` lo cierran.
+- Los bloques se alinean a una rejilla de 0.5 m y se dibujan con un 0.2% de solape para ocultar las caras internas y evitar el *z-fighting* entre bloques apilados.
+- El tejado es un prisma triangular (`PieceShape::Wedge`) con colisión AABB; `R` lo gira en pasos de 90° para formar tejados a dos aguas y rampas.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
@@ -183,6 +194,8 @@ actual antes de abrirlo.
 - Cubeta de agua y lava probadas: ambas caen y se extienden; la lava fluye más despacio y queda más espesa.
 - Árboles de malla con tronco, ramas y follaje revisados visualmente en el mundo plano.
 - Láminas grandes de agua revisadas sin el patrón de mosaico (ruido continuo y mayor profundidad mínima).
+- Casa de prueba construida con 108 bloques de 1 m: suelo de piedra, muros de madera, puerta, ventanas y tejado escalonado. Revisada en captura (`docs/casa.png`).
+- Bloques apilados comprobados sin parpadeo de caras coincidentes; la madera muestra tablones y juntas en el shader.
 - Pincel bloqueado para Madera/Hojas comprobado en la lógica de colocación.
 - Mallado del terreno y árboles con el aumento de polígonos compilado y validado en capturas.
 - Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **natural por defecto**; marca **INVERTIR X/Y** si prefieres invertir ambos ejes.

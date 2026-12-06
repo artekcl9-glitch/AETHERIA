@@ -87,7 +87,7 @@ impl Substance {
             Substance::Sand => vec3(0.66, 0.58, 0.40),
             Substance::Snow => vec3(0.84, 0.88, 0.93),
             Substance::Clay => vec3(0.48, 0.26, 0.19),
-            Substance::Wood => vec3(0.27, 0.18, 0.10),
+            Substance::Wood => vec3(0.42, 0.29, 0.16),
             Substance::Leaves => vec3(0.11, 0.26, 0.09),
             Substance::Crystal => vec3(0.22, 0.62, 0.72),
             Substance::Obsidian => vec3(0.07, 0.06, 0.10),

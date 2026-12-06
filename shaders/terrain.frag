@@ -84,6 +84,29 @@ void main() {
         // leaves: add a little transmitted green light
         albedo *= 0.9 + 0.18 * max(N.y, 0.0);
     }
+    if (mat > 10.5 && mat < 11.5) {
+        // Built planks (material 11). Horizontal boards on walls, boards
+        // running along X on floors and ceilings. Dark seams plus a per-board
+        // tone make houses look built instead of painted brown.
+        float coord;
+        float along;
+        if (abs(N.y) < 0.7) {
+            coord = v_world.y;
+            along = abs(N.x) > abs(N.z) ? v_world.z : v_world.x;
+        } else {
+            coord = v_world.z;
+            along = v_world.x;
+        }
+        float boardf = coord / 0.32;
+        float board = fract(boardf);
+        float seam = smoothstep(0.0, 0.07, min(board, 1.0 - board));
+        albedo *= mix(0.56, 1.0, seam);
+        float id = floor(boardf) + (abs(N.y) >= 0.7 ? 37.0 : 0.0);
+        float tone = hash13(vec3(id, floor(along * 0.65), 4.0));
+        albedo *= 0.88 + tone * 0.24;
+        float grain2 = vnoise(vec3(along * 8.0, id * 5.3, 2.0)) - 0.5;
+        albedo *= 1.0 + grain2 * 0.13;
+    }
 
     float ndl = max(dot(N, L), 0.0);
     float wrap = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);

@@ -723,6 +723,8 @@ struct Waterfall {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BuildTool {
     Sphere,
+    Block,
+    Roof,
     Wall,
     Floor,
     Water,
@@ -734,6 +736,8 @@ impl BuildTool {
     fn label(self) -> &'static str {
         match self {
             BuildTool::Sphere => "Pincel",
+            BuildTool::Block => "Bloque",
+            BuildTool::Roof => "Tejado",
             BuildTool::Wall => "Pared",
             BuildTool::Floor => "Piso",
             BuildTool::Water => "Cubeta de agua",
@@ -1213,6 +1217,14 @@ struct Structure {
     half: Vec3,
     yaw: f32,
     substance: Substance,
+    shape: PieceShape,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PieceShape {
+    Box,
+    /// Triangular prism used for roofs and ramps.
+    Wedge,
 }
 
 #[inline]
@@ -1249,6 +1261,28 @@ fn add_quad(
     }
 }
 
+/// Material id used when drawing a built piece.
+fn piece_material(substance: Substance) -> f32 {
+    // Built wood uses its own material id (11) so the shader can draw real
+    // planks and seams; trees keep id 7 and stay bark-like.
+    if substance == Substance::Wood {
+        11.0
+    } else {
+        substance.id() as f32
+    }
+}
+
+/// Vertex colour for a built face, with a gentle per-face shade.
+fn piece_color(substance: Substance, shade: f32) -> [u8; 4] {
+    let tint = substance.base_color() * 1.10 * shade;
+    [
+        (tint.x.clamp(0.0, 1.0) * 255.0) as u8,
+        (tint.y.clamp(0.0, 1.0) * 255.0) as u8,
+        (tint.z.clamp(0.0, 1.0) * 255.0) as u8,
+        255,
+    ]
+}
+
 fn push_box(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u16>,
@@ -1257,14 +1291,8 @@ fn push_box(
     yaw: f32,
     substance: Substance,
 ) {
-    let tint = substance.base_color() * 1.10;
-    let color = [
-        (tint.x.clamp(0.0, 1.0) * 255.0) as u8,
-        (tint.y.clamp(0.0, 1.0) * 255.0) as u8,
-        (tint.z.clamp(0.0, 1.0) * 255.0) as u8,
-        255,
-    ];
-    let mat = substance.id() as f32;
+    let mat = piece_material(substance);
+    let color_for = |shade: f32| piece_color(substance, shade);
     let p = |sx: f32, sy: f32, sz: f32| {
         center + rotate_y(vec3(sx * half.x, sy * half.y, sz * half.z), yaw)
     };
@@ -1326,8 +1354,115 @@ fn push_box(
         ),
     ];
     for (q, normal) in faces {
-        add_quad(vertices, indices, q, normal, color, mat);
+        // Gentle per-face shading. The shader already lights the normals, this
+        // just stops flat cubes from reading as a single plastic colour.
+        let shade = if normal.y > 0.5 {
+            1.04
+        } else if normal.y < -0.5 {
+            0.80
+        } else {
+            0.96
+        };
+        add_quad(vertices, indices, q, normal, color_for(shade), mat);
     }
+}
+
+fn add_tri(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    tri: [Vec3; 3],
+    normal: Vec3,
+    color: [u8; 4],
+    mat: f32,
+) {
+    if vertices.len() + 3 > 60_000 {
+        return;
+    }
+    let base = vertices.len() as u16;
+    for p in tri {
+        vertices.push(Vertex {
+            position: p,
+            uv: vec2(0.0, 0.0),
+            color,
+            normal: vec4(normal.x, normal.y, normal.z, mat),
+        });
+    }
+    let face = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+    if face.dot(normal) >= 0.0 {
+        indices.extend_from_slice(&[base, base + 1, base + 2]);
+    } else {
+        indices.extend_from_slice(&[base, base + 2, base + 1]);
+    }
+}
+
+/// Triangular prism: full height at -Z, tapering to the floor at +Z. Two of
+/// these mirrored make a gabled roof; rotating with R aims the slope.
+fn push_wedge(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    center: Vec3,
+    half: Vec3,
+    yaw: f32,
+    substance: Substance,
+) {
+    let mat = piece_material(substance);
+    let p = |sx: f32, sy: f32, sz: f32| {
+        center + rotate_y(vec3(sx * half.x, sy * half.y, sz * half.z), yaw)
+    };
+    let n = |nx: f32, ny: f32, nz: f32| rotate_y(vec3(nx, ny, nz), yaw);
+
+    let b0 = p(-1.0, -1.0, -1.0);
+    let b1 = p(1.0, -1.0, -1.0);
+    let b2 = p(1.0, -1.0, 1.0);
+    let b3 = p(-1.0, -1.0, 1.0);
+    let t0 = p(-1.0, 1.0, -1.0);
+    let t1 = p(1.0, 1.0, -1.0);
+
+    // Bottom.
+    add_quad(
+        vertices,
+        indices,
+        [b0, b1, b2, b3],
+        n(0.0, -1.0, 0.0),
+        piece_color(substance, 0.80),
+        mat,
+    );
+    // Vertical back face.
+    add_quad(
+        vertices,
+        indices,
+        [b0, b1, t1, t0],
+        n(0.0, 0.0, -1.0),
+        piece_color(substance, 0.96),
+        mat,
+    );
+    // Sloped roof plane.
+    let slope = n(0.0, half.z, half.y).normalize_or_zero();
+    add_quad(
+        vertices,
+        indices,
+        [t0, t1, b2, b3],
+        slope,
+        piece_color(substance, 1.08),
+        mat,
+    );
+    // Two triangular sides.
+    add_tri(
+        vertices,
+        indices,
+        [b0, t0, b3],
+        n(-1.0, 0.0, 0.0),
+        piece_color(substance, 0.90),
+        mat,
+    );
+    add_tri(
+        vertices,
+        indices,
+        [b1, b2, t1],
+        n(1.0, 0.0, 0.0),
+        piece_color(substance, 0.94),
+        mat,
+    );
 }
 
 /// Add a smooth ellipsoid to a mesh (avatar body and tree foliage).
@@ -1467,7 +1602,8 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
             255,
         ]
     };
-    let wood = u8c(Substance::Wood.base_color());
+    // Bark is a little deeper and greyer than planks.
+    let wood = u8c(Substance::Wood.base_color() * 0.80);
     let leaf = Substance::Leaves.base_color();
 
     let base = vec3(tree.x, tree.ground - 0.5, tree.z);
@@ -1780,7 +1916,7 @@ impl Game {
             particles: Vec::new(),
             waterfalls: Vec::new(),
             splash_timer: 0.0,
-            build_tool: BuildTool::Sphere,
+            build_tool: BuildTool::Block,
             piece_rotation: 0,
             structures: Vec::new(),
             structure_mesh: Mesh {
@@ -1844,6 +1980,8 @@ impl Game {
         let inner = outer * 0.42;
         let tools = [
             BuildTool::Sphere,
+            BuildTool::Block,
+            BuildTool::Roof,
             BuildTool::Wall,
             BuildTool::Floor,
             BuildTool::Tree,
@@ -1910,6 +2048,8 @@ impl Game {
             }
             let label = match tools[k] {
                 BuildTool::Sphere => "Pincel",
+                BuildTool::Block => "Bloque",
+                BuildTool::Roof => "Tejado",
                 BuildTool::Wall => "Pared",
                 BuildTool::Floor => "Piso",
                 BuildTool::Water => "Agua",
@@ -1935,6 +2075,69 @@ impl Game {
             match tools[k] {
                 BuildTool::Sphere => {
                     draw_circle(icon_c.x, icon_c.y, 9.0, Color::new(0.78, 0.66, 0.48, 1.0));
+                }
+                BuildTool::Block => {
+                    let s = 9.0;
+                    draw_rectangle(
+                        icon_c.x - s,
+                        icon_c.y - s,
+                        s * 2.0,
+                        s * 2.0,
+                        Color::new(0.74, 0.62, 0.44, 1.0),
+                    );
+                    draw_rectangle(
+                        icon_c.x - s,
+                        icon_c.y - s,
+                        s * 2.0,
+                        3.0,
+                        Color::new(0.88, 0.76, 0.56, 1.0),
+                    );
+                    draw_rectangle(
+                        icon_c.x + s - 3.0,
+                        icon_c.y - s,
+                        3.0,
+                        s * 2.0,
+                        Color::new(0.55, 0.45, 0.32, 1.0),
+                    );
+                    draw_line(
+                        icon_c.x - s,
+                        icon_c.y + 1.0,
+                        icon_c.x + s,
+                        icon_c.y + 1.0,
+                        1.0,
+                        Color::new(0.48, 0.38, 0.26, 1.0),
+                    );
+                }
+                BuildTool::Roof => {
+                    draw_triangle(
+                        vec2(icon_c.x - 14.0, icon_c.y + 5.0),
+                        vec2(icon_c.x, icon_c.y - 11.0),
+                        vec2(icon_c.x + 14.0, icon_c.y + 5.0),
+                        Color::new(0.66, 0.44, 0.30, 1.0),
+                    );
+                    draw_line(
+                        icon_c.x - 14.0,
+                        icon_c.y + 5.0,
+                        icon_c.x,
+                        icon_c.y - 11.0,
+                        1.4,
+                        Color::new(0.86, 0.62, 0.42, 1.0),
+                    );
+                    draw_line(
+                        icon_c.x,
+                        icon_c.y - 11.0,
+                        icon_c.x + 14.0,
+                        icon_c.y + 5.0,
+                        1.4,
+                        Color::new(0.50, 0.32, 0.22, 1.0),
+                    );
+                    draw_rectangle(
+                        icon_c.x - 10.0,
+                        icon_c.y + 5.0,
+                        20.0,
+                        6.0,
+                        Color::new(0.48, 0.33, 0.22, 1.0),
+                    );
                 }
                 BuildTool::Wall => {
                     draw_rectangle(icon_c.x - 6.0, icon_c.y - 11.0, 12.0, 22.0, Color::new(0.72, 0.68, 0.58, 1.0));
@@ -2050,19 +2253,54 @@ impl Game {
     }
 
     /// World transform for the piece currently selected in the build tool.
-    fn piece_placement(&self, hit: &world::RayHit) -> Option<(Vec3, Vec3, f32)> {
+    fn piece_placement(
+        &self,
+        hit: &world::RayHit,
+    ) -> Option<(Vec3, Vec3, f32, PieceShape)> {
         let yaw = self.piece_rotation as f32 * std::f32::consts::FRAC_PI_2;
         let cx = (hit.point.x * 2.0).round() * 0.5;
         let cz = (hit.point.z * 2.0).round() * 0.5;
         match self.build_tool {
             BuildTool::Sphere | BuildTool::Water | BuildTool::Lava | BuildTool::Tree => None,
+            BuildTool::Block => {
+                // Step out of the hit surface first, then snap to the half
+                // metre grid. Stacking two blocks always lands flush.
+                let p = hit.point + hit.normal * 0.5;
+                let snap = |v: f32| (v * 2.0).round() * 0.5;
+                Some((
+                    vec3(snap(p.x), snap(p.y), snap(p.z)),
+                    vec3(0.5, 0.5, 0.5),
+                    0.0,
+                    PieceShape::Box,
+                ))
+            }
+            BuildTool::Roof => {
+                let p = hit.point + hit.normal * 0.5;
+                let snap = |v: f32| (v * 2.0).round() * 0.5;
+                Some((
+                    vec3(snap(p.x), snap(p.y), snap(p.z)),
+                    vec3(0.5, 0.5, 0.5),
+                    yaw,
+                    PieceShape::Wedge,
+                ))
+            }
             BuildTool::Wall => {
                 let half = vec3(2.0, 1.5, 0.075);
-                Some((vec3(cx, hit.point.y + half.y + 0.02, cz), half, yaw))
+                Some((
+                    vec3(cx, hit.point.y + half.y + 0.02, cz),
+                    half,
+                    yaw,
+                    PieceShape::Box,
+                ))
             }
             BuildTool::Floor => {
                 let half = vec3(2.0, 0.06, 1.5);
-                Some((vec3(cx, hit.point.y + half.y + 0.02, cz), half, yaw))
+                Some((
+                    vec3(cx, hit.point.y + half.y + 0.02, cz),
+                    half,
+                    yaw,
+                    PieceShape::Box,
+                ))
             }
         }
     }
@@ -2237,14 +2475,28 @@ impl Game {
         let mut vertices: Vec<Vertex> = Vec::new();
         let mut indices: Vec<u16> = Vec::new();
         for s in &self.structures {
-            push_box(
-                &mut vertices,
-                &mut indices,
-                s.center,
-                s.half,
-                s.yaw,
-                s.substance,
-            );
+            // Slight overlap between neighbouring pieces hides the shared
+            // internal faces and kills the z-fighting that made stacked
+            // blocks shimmer.
+            let half = s.half * 1.002;
+            match s.shape {
+                PieceShape::Box => push_box(
+                    &mut vertices,
+                    &mut indices,
+                    s.center,
+                    half,
+                    s.yaw,
+                    s.substance,
+                ),
+                PieceShape::Wedge => push_wedge(
+                    &mut vertices,
+                    &mut indices,
+                    s.center,
+                    half,
+                    s.yaw,
+                    s.substance,
+                ),
+            }
         }
         self.structure_mesh = Mesh {
             vertices,
@@ -2260,12 +2512,13 @@ impl Game {
             self.place_cooldown = 0.35;
             return;
         }
-        if let Some((center, half, yaw)) = self.piece_placement(hit) {
+        if let Some((center, half, yaw, shape)) = self.piece_placement(hit) {
             self.structures.push(Structure {
                 center,
                 half,
                 yaw,
                 substance: stack.substance,
+                shape,
             });
             // Rotations are multiples of 90°, so the collider stays axis-aligned.
             let aabb_half = if self.piece_rotation % 2 == 0 {
@@ -2279,12 +2532,17 @@ impl Game {
             });
             self.rebuild_structures();
             inventory.consume_selected();
-            self.notify(format!(
-                "{} de {}  ({} grados)",
-                self.build_tool.label(),
-                stack.substance.name(),
-                self.piece_rotation * 90
-            ));
+            let msg = if self.build_tool == BuildTool::Block {
+                format!("Bloque de {}", stack.substance.name())
+            } else {
+                format!(
+                    "{} de {}  ({} grados)",
+                    self.build_tool.label(),
+                    stack.substance.name(),
+                    self.piece_rotation * 90
+                )
+            };
+            self.notify(msg);
             self.place_cooldown = 0.20;
         }
     }
@@ -2319,6 +2577,26 @@ impl Game {
                 (None, None) => None,
             };
             if let Some(t) = t {
+                if t <= max_dist && best.map_or(true, |(_, bt)| t < bt) {
+                    best = Some((i, t));
+                }
+            }
+        }
+        best
+    }
+
+    fn pick_structure(&self, eye: Vec3, dir: Vec3, max_dist: f32) -> Option<(usize, f32)> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, s) in self.structures.iter().enumerate() {
+            // Conservative AABB. Rotations are multiples of 90°, so swapping
+            // X/Z is enough.
+            let quarter = (s.yaw / std::f32::consts::FRAC_PI_2).round() as i32;
+            let half = if quarter.rem_euclid(2) == 1 {
+                vec3(s.half.z, s.half.y, s.half.x)
+            } else {
+                s.half
+            };
+            if let Some(t) = ray_aabb(eye, dir, s.center - half, s.center + half) {
                 if t <= max_dist && best.map_or(true, |(_, bt)| t < bt) {
                     best = Some((i, t));
                 }
@@ -2511,12 +2789,35 @@ impl Game {
             }
             return;
         }
-        let Some((center, half, yaw)) = self.piece_placement(&hit) else {
+        let Some((center, half, yaw, shape)) = self.piece_placement(&hit) else {
             return;
         };
         let p = |sx: f32, sy: f32, sz: f32| {
             center + rotate_y(vec3(sx * half.x, sy * half.y, sz * half.z), yaw)
         };
+        let col = Color::new(1.0, 0.84, 0.34, 0.95);
+        if shape == PieceShape::Wedge {
+            let b0 = p(-1.0, -1.0, -1.0);
+            let b1 = p(1.0, -1.0, -1.0);
+            let b2 = p(1.0, -1.0, 1.0);
+            let b3 = p(-1.0, -1.0, 1.0);
+            let t0 = p(-1.0, 1.0, -1.0);
+            let t1 = p(1.0, 1.0, -1.0);
+            for (a, b) in [
+                (b0, b1),
+                (b1, b2),
+                (b2, b3),
+                (b3, b0),
+                (b0, t0),
+                (b1, t1),
+                (t0, t1),
+                (t0, b3),
+                (t1, b2),
+            ] {
+                draw_line_3d(a, b, col);
+            }
+            return;
+        }
         let corners = [
             p(-1.0, -1.0, -1.0),
             p(1.0, -1.0, -1.0),
@@ -2541,7 +2842,6 @@ impl Game {
             (2, 6),
             (3, 7),
         ];
-        let col = Color::new(1.0, 0.84, 0.34, 0.95);
         for (a, b) in edges {
             draw_line_3d(corners[a], corners[b], col);
         }
@@ -2799,9 +3099,89 @@ impl Game {
                 &mk(vec3(base.x - side.x * 3.5, ground, base.z - side.z * 3.5)),
                 inventory,
             );
+            inventory.select(6);
+            self.build_tool = BuildTool::Roof;
+            self.piece_rotation = 0;
+            self.place_piece(
+                &mk(vec3(base.x + side.x * 2.5, ground, base.z + side.z * 2.5)),
+                inventory,
+            );
             self.build_tool = BuildTool::Wall;
             self.piece_rotation = 0;
             self.notify("Piezas de prueba colocadas");
+        }
+        // Validation helper: build a small wooden house out of 1 m blocks.
+        if std::env::var("AETHERIA_HOUSE").is_ok() && self.frame == 8 {
+            // Fixed relative to the world spawn so the camera can be moved
+            // independently for screenshots.
+            let spawn = self.world.find_spawn();
+            let f = vec3(0.35f32.sin(), 0.0, -0.35f32.cos());
+            let origin = spawn + f * 11.0;
+            let bx = origin.x.floor();
+            let bz = origin.z.floor();
+            let g = self.world.surface_height(origin.x, origin.z).round();
+            let mk = |point: Vec3| world::RayHit {
+                point,
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            self.build_tool = BuildTool::Block;
+            self.piece_rotation = 0;
+            let mut blocks = 0usize;
+            let put = |this: &mut Self,
+                           inventory: &mut Inventory,
+                           slot: usize,
+                           x: i32,
+                           z: i32,
+                           level: i32,
+                           blocks: &mut usize| {
+                inventory.select(slot);
+                this.place_piece(
+                    &mk(vec3(bx + x as f32, g + level as f32, bz + z as f32)),
+                    inventory,
+                );
+                *blocks += 1;
+            };
+            // Stone floor.
+            for x in 0..6 {
+                for z in 0..4 {
+                    put(self, inventory, 2, x, z, 0, &mut blocks);
+                }
+            }
+            // Wood walls with a two block doorway and windows on the near
+            // (south, z == 3) face.
+            for level in 1..=3 {
+                for x in 0..6 {
+                    for z in 0..4 {
+                        let edge = x == 0 || x == 5 || z == 0 || z == 3;
+                        if !edge {
+                            continue;
+                        }
+                        if z == 3 && (x == 2 || x == 3) && level <= 2 {
+                            continue; // doorway
+                        }
+                        if level == 2 && z == 3 && (x == 1 || x == 4) {
+                            continue; // windows
+                        }
+                        put(self, inventory, 6, x, z, level, &mut blocks);
+                    }
+                }
+            }
+            // Stepped wooden roof, one block narrower per level.
+            for (level, inset) in [(4i32, 0i32), (5, 1), (6, 2)] {
+                for x in inset..(6 - inset) {
+                    for z in inset..(4 - inset) {
+                        put(self, inventory, 6, x, z, level, &mut blocks);
+                    }
+                }
+            }
+            self.build_tool = BuildTool::Block;
+            self.notify(format!(
+                "Casa de prueba: {} bloques en {:.0},{:.0}",
+                blocks, bx + 2.5, bz + 2.0
+            ));
+            println!("house at {:.1} {:.1} {:.1}", bx + 2.5, g, bz + 2.0);
         }
         // Validation helper: flood the ground with many water buckets.
         if std::env::var("AETHERIA_FLOOD").is_ok() && self.frame == 8 {
@@ -3049,6 +3429,18 @@ impl Game {
                 self.piece_rotation * 90
             ));
         }
+        if is_key_pressed(KeyCode::B) {
+            self.build_tool = BuildTool::Block;
+            self.notify("Herramienta: Bloque de 1 m");
+        }
+        if is_key_pressed(KeyCode::V) {
+            self.build_tool = BuildTool::Sphere;
+            self.notify("Herramienta: Pincel");
+        }
+        if is_key_pressed(KeyCode::T) {
+            self.build_tool = BuildTool::Roof;
+            self.notify("Herramienta: Tejado (R orienta la pendiente)");
+        }
 
         let yaw = self.player.yaw;
         let forward = vec3(yaw.sin(), 0.0, -yaw.cos());
@@ -3120,6 +3512,29 @@ impl Game {
 
         let left = is_mouse_button_down(MouseButton::Left);
         if left && self.action_cooldown <= 0.0 {
+            // Picking a built piece back up has priority over the terrain.
+            let mut piece_removed = false;
+            if let Some((si, st)) = self.pick_structure(aim_eye, aim_dir, reach) {
+                let terrain_blocked = self
+                    .hit
+                    .map(|h| h.distance + 0.2 < st)
+                    .unwrap_or(false);
+                if !terrain_blocked {
+                    let removed = self.structures.remove(si);
+                    // Structures and their colliders are pushed together, so
+                    // the index matches while both lists are untouched.
+                    if si < self.world.build_boxes.len() {
+                        self.world.build_boxes.remove(si);
+                    }
+                    self.rebuild_structures();
+                    inventory.add(removed.substance, 1);
+                    self.notify(format!("{} retirado", removed.substance.name()));
+                    self.action_cooldown = 0.18;
+                    self.hit = None;
+                    piece_removed = true;
+                }
+            }
+            if !piece_removed {
             let mut tree_mined = false;
             if let Some((ti, t)) = self.pick_tree(aim_eye, aim_dir, reach) {
                 let terrain_blocked = self
@@ -3173,6 +3588,7 @@ impl Game {
                 self.hit = None;
             }
             }
+            }
         }
 
         let right_click = is_mouse_button_down(MouseButton::Right);
@@ -3183,7 +3599,7 @@ impl Game {
                         let stack = inventory.selected_stack();
                         if !stack.substance.can_brush() {
                             self.notify(
-                                "Madera/Hojas no se colocan con el pincel: usa Pared/Piso o planta un arbol",
+                                "Madera/Hojas no van con el pincel: usa Bloque/Tejado/Pared o planta un arbol",
                             );
                             self.place_cooldown = 0.40;
                         } else if stack.count > 0 {
@@ -3219,7 +3635,10 @@ impl Game {
                             self.place_cooldown = 0.35;
                         }
                     }
-                    BuildTool::Wall | BuildTool::Floor => {
+                    BuildTool::Block
+                    | BuildTool::Roof
+                    | BuildTool::Wall
+                    | BuildTool::Floor => {
                         self.place_piece(&hit, inventory);
                         self.hit = None;
                     }
@@ -3766,12 +4185,21 @@ impl Game {
             self.build_tool == BuildTool::Sphere && !selected.substance.can_brush();
         let mode = match self.build_tool {
             BuildTool::Sphere if brush_blocked => format!(
-                "Modo Pincel   |   {} no se coloca con pincel: usa Pared/Piso o Arbol",
+                "Modo Pincel   |   {} no va con pincel: usa Bloque/Tejado/Pared o Arbol",
                 selected.substance.name()
             ),
             BuildTool::Sphere => {
-                "Modo Pincel   |   G rueda de herramientas".to_owned()
+                "Modo Pincel   |   G rueda de herramientas   |   B bloque".to_owned()
             }
+            BuildTool::Block => format!(
+                "Modo Bloque de {}   |   clic derecho para colocar   |   V pincel",
+                selected.substance.name()
+            ),
+            BuildTool::Roof => format!(
+                "Modo Tejado de {}  {} grados   |   clic derecho   |   R orientar",
+                selected.substance.name(),
+                self.piece_rotation * 90
+            ),
             BuildTool::Water | BuildTool::Lava => format!(
                 "Modo {}   |   clic derecho para verter   |   G rueda",
                 self.build_tool.label()
@@ -3838,7 +4266,7 @@ impl Game {
 
         // Controls hint (bottom-left).
         ui::shadow_text(
-            "WASD | ESPACIO | G rueda | R rotar | F5 camara | E inventario | 1-9 y 0",
+            "WASD | ESPACIO | G rueda | B bloque | T tejado | V pincel | R rotar | F5 camara | E inventario",
             20.0,
             sh - 20.0,
             13.0,
@@ -4039,23 +4467,27 @@ impl Game {
             1.0,
         );
         let tool_gap = 14.0f32;
-        let tool_w = (grid_w - 2.0 * tool_gap) / 3.0;
+        let tool_cols = 4usize;
+        let tool_w = (grid_w - (tool_cols - 1) as f32 * tool_gap) / tool_cols as f32;
         let tool_h = 100.0f32;
         let tools = [
             BuildTool::Sphere,
+            BuildTool::Block,
+            BuildTool::Roof,
             BuildTool::Wall,
             BuildTool::Floor,
             BuildTool::Tree,
             BuildTool::Water,
             BuildTool::Lava,
         ];
-        let tools_w = 3.0 * tool_w + 2.0 * tool_gap;
+        let tools_w =
+            tool_cols as f32 * tool_w + (tool_cols - 1) as f32 * tool_gap;
         let tx0 = px + (panel_w - tools_w) * 0.5;
         let ty = py + 400.0;
         for (k, tool) in tools.iter().enumerate() {
-            let ty = ty + (k / 3) as f32 * (tool_h + tool_gap);
+            let ty = ty + (k / tool_cols) as f32 * (tool_h + tool_gap);
             let rect = Rect::new(
-                tx0 + (k % 3) as f32 * (tool_w + tool_gap),
+                tx0 + (k % tool_cols) as f32 * (tool_w + tool_gap),
                 ty,
                 tool_w,
                 tool_h,
@@ -4105,6 +4537,35 @@ impl Game {
                     draw_circle(cx, ty + 58.0, 23.0, dark);
                     draw_circle(cx - 4.0, ty + 54.0, 19.0, base);
                     draw_circle(cx - 8.0, ty + 50.0, 8.0, light);
+                }
+                BuildTool::Block => {
+                    let s = 18.0;
+                    let cyy = ty + 56.0;
+                    draw_rectangle(cx - s, cyy - s, s * 2.0, s * 2.0, base);
+                    draw_rectangle(cx - s, cyy - s, s * 2.0, 5.0, light);
+                    draw_rectangle(cx + s - 5.0, cyy - s, 5.0, s * 2.0, dark);
+                    draw_rectangle_lines(
+                        cx - s,
+                        cyy - s,
+                        s * 2.0,
+                        s * 2.0,
+                        1.2,
+                        dark,
+                    );
+                    draw_line(cx - s, cyy - 3.0, cx + s, cyy - 3.0, 1.0, dark);
+                    draw_line(cx - s, cyy + 4.0, cx + s, cyy + 4.0, 1.0, dark);
+                }
+                BuildTool::Roof => {
+                    let cyy = ty + 60.0;
+                    draw_triangle(
+                        vec2(cx - 34.0, cyy + 12.0),
+                        vec2(cx, cyy - 22.0),
+                        vec2(cx + 34.0, cyy + 12.0),
+                        base,
+                    );
+                    draw_line(cx - 34.0, cyy + 12.0, cx, cyy - 22.0, 1.6, light);
+                    draw_line(cx, cyy - 22.0, cx + 34.0, cyy + 12.0, 1.6, dark);
+                    draw_rectangle(cx - 24.0, cyy + 12.0, 48.0, 12.0, dark);
                 }
                 BuildTool::Wall => {
                     draw_rectangle(cx - 14.0, ty + 34.0, 28.0, 50.0, base);
@@ -4179,6 +4640,8 @@ impl Game {
             }
             let hint = match *tool {
                 BuildTool::Sphere => "esfera de materia",
+                BuildTool::Block => "cubo de 1 m para casas",
+                BuildTool::Roof => "R: orientar la pendiente",
                 BuildTool::Wall | BuildTool::Floor => "R: girar 90 grados",
                 BuildTool::Water | BuildTool::Lava => "clic derecho: verter",
                 BuildTool::Tree => "clic derecho: plantar",

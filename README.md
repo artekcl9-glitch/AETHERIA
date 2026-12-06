@@ -20,6 +20,7 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
 - **Pantalla de inventario** (`E` o `I`): los 10 espacios en grande, con nombre, cantidad y selección con un clic. También admite `1`…`9` y `0`.
 - **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
+- **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. `V` alterna tercera/primera persona; también se cambia desde el menú.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
 - **Agua con volumen real**: el agua solo se dibuja donde existe. Un agujero seco ya no muestra agua aunque baje por debajo del nivel del mar; si el hueco conecta de verdad con el mar, el agua se drena hacia él, lo rellena y salpica.
 - **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y cortinas de gotas mientras un hueco se está inundando.
@@ -83,6 +84,7 @@ cargo build --release
 | Bajar volando | `Ctrl` o `C` |
 | Correr | `Shift` |
 | Activar/desactivar vuelo | `F` |
+| Cambiar cámara (tercera/primera persona) | `V` |
 | Excavar | Clic izquierdo |
 | Colocar materia / pieza | Clic derecho |
 | Cambiar herramienta (esfera / pared / piso) | `G` |
@@ -93,7 +95,7 @@ cargo build --release
 | Menú del mundo | `Tab` o `Esc` |
 | Depuración (coordenadas, chunks, objetivo) | `F3` |
 
-Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
+Al arrancar, el jugador se ve en **tercera persona**; `V` pasa a primera persona (el avatar se oculta). Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
 
 ## Estructura del proyecto
 
@@ -126,6 +128,7 @@ voxel-realms/
 - La malla de agua solo cubre columnas con agua (más una falda de 4 m bajo las playas, oculta por el terreno y recortada en las columnas editadas). Así la orilla se ve suave y los agujeros secos quedan completamente secos.
 - El **modo plano** rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y los árboles se desactivan.
 - Las **piezas rectas** son cajas finas con giro de 90°. Se mallan con 6 caras y su collider se mantiene alineado a los ejes (AABB), por eso las paredes bloquean y los pisos sostienen al jugador sin simulación extra.
+- El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
 
@@ -133,7 +136,7 @@ voxel-realms/
 
 - Compilación en modo `release` sin warnings.
 - Shaders validados con `glslangValidator`.
-- Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo mundo plano, piezas rectas, menú, inventario y efectos de agua.
+- Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo mundo plano, avatar en tercera persona, piezas rectas, menú, inventario y efectos de agua.
 - Inventario comprobado: 10 espacios, con `0` mapeado al décimo.
 - Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
 - `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).

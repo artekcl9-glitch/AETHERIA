@@ -779,6 +779,79 @@ fn push_box(
     }
 }
 
+/// Add a (optionally animated) ellipsoid to a mesh. Used for the player body,
+/// which keeps the smooth look instead of a blocky Minecraft avatar.
+fn push_ellipsoid(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    origin: Vec3,
+    yaw: f32,
+    center: Vec3,
+    radii: Vec3,
+    pivot: Option<Vec3>,
+    swing: f32,
+    color: [u8; 4],
+) {
+    const STACKS: usize = 8;
+    const SLICES: usize = 12;
+    if vertices.len() + (STACKS + 1) * (SLICES + 1) > 60_000 {
+        return;
+    }
+    let base = vertices.len() as u16;
+    for i in 0..=STACKS {
+        let phi = std::f32::consts::PI * i as f32 / STACKS as f32;
+        let sy = phi.cos();
+        let sr = phi.sin();
+        for j in 0..=SLICES {
+            let theta = std::f32::consts::TAU * j as f32 / SLICES as f32;
+            let unit = vec3(sr * theta.cos(), sy, sr * theta.sin());
+            let mut p =
+                center + vec3(unit.x * radii.x, unit.y * radii.y, unit.z * radii.z);
+            let mut n = vec3(
+                unit.x / radii.x,
+                unit.y / radii.y,
+                unit.z / radii.z,
+            )
+            .normalize_or_zero();
+            if let Some(pv) = pivot {
+                let (s, c) = swing.sin_cos();
+                let d = p - pv;
+                p = pv + vec3(d.x, d.y * c - d.z * s, d.y * s + d.z * c);
+                n = vec3(n.x, n.y * c - n.z * s, n.y * s + n.z * c);
+            }
+            p = rotate_y(p, yaw) + origin;
+            n = rotate_y(n, yaw);
+            vertices.push(Vertex {
+                position: p,
+                uv: vec2(0.0, 0.0),
+                color,
+                normal: vec4(n.x, n.y, n.z, 1.0),
+            });
+        }
+    }
+    for i in 0..STACKS {
+        for j in 0..SLICES {
+            let a = base + (i * (SLICES + 1) + j) as u16;
+            let b = a + 1;
+            let c = a + (SLICES + 1) as u16;
+            let d = c + 1;
+            let pa = vertices[a as usize].position;
+            let pb = vertices[b as usize].position;
+            let pc = vertices[c as usize].position;
+            let na = vec3(
+                vertices[a as usize].normal.x,
+                vertices[a as usize].normal.y,
+                vertices[a as usize].normal.z,
+            );
+            if (pb - pa).cross(pc - pa).dot(na) >= 0.0 {
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
+            } else {
+                indices.extend_from_slice(&[a, b, c, b, d, c]);
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Game
 // ---------------------------------------------------------------------------
@@ -809,6 +882,7 @@ struct Game {
     piece_rotation: i32,
     structures: Vec<Structure>,
     structure_mesh: Mesh,
+    third_person: bool,
 
     screenshot: Option<String>,
     screenshot_frame: u64,
@@ -850,6 +924,8 @@ impl Game {
         } else {
             None
         };
+        let force_first_person = std::env::var("AETHERIA_FIRST").is_ok()
+            || std::env::var("AETHERIA_CAM").is_ok();
         let screenshot_yaw = std::env::var("AETHERIA_YAW")
             .ok()
             .and_then(|v| v.parse::<f32>().ok());
@@ -910,6 +986,7 @@ impl Game {
                 indices: Vec::new(),
                 texture: Some(texture.clone()),
             },
+            third_person: !force_first_person,
             screenshot,
             screenshot_frame,
             force_menu_frame,
@@ -970,6 +1047,172 @@ impl Game {
                 let half = vec3(2.0, 0.06, 1.5);
                 Some((vec3(cx, hit.point.y + half.y + 0.02, cz), half, yaw))
             }
+        }
+    }
+
+    /// Eye position and view direction for the active camera.
+    fn camera_pose(&self) -> (Vec3, Vec3) {
+        if !self.third_person {
+            return (self.player.eye(), self.player.look_dir());
+        }
+        let look = self.player.look_dir();
+        let mut right = look.cross(vec3(0.0, 1.0, 0.0));
+        if right.length_squared() < 1e-4 {
+            right = vec3(1.0, 0.0, 0.0);
+        } else {
+            right = right.normalize();
+        }
+        let up = right.cross(look).normalize_or_zero();
+        let pivot = self.player.pos + vec3(0.0, 1.45, 0.0);
+        let shoulder = right * 0.58 + up * 0.32;
+        let desired = 3.9f32;
+        let mut dist = desired;
+        let back = (-look * desired + shoulder).normalize_or_zero();
+        if let Some(hit) = self.world.raycast(pivot, back, desired + 0.45) {
+            dist = (hit.distance - 0.28).clamp(0.9, desired);
+        }
+        let blend = dist / desired;
+        let mut eye = pivot - look * dist + shoulder * (0.45 + 0.55 * blend);
+        if self.world.is_solid_at(eye) {
+            eye.y += 0.45;
+        }
+        let target = pivot + look * 5.5 + shoulder;
+        let forward = (target - eye).normalize_or_zero();
+        let forward = if forward.length_squared() < 0.5 {
+            look
+        } else {
+            forward
+        };
+        (eye, forward)
+    }
+
+    fn build_avatar_mesh(&self) -> Mesh {
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut indices: Vec<u16> = Vec::new();
+        let bob = (self.player.walk_phase * 2.0).sin()
+            * 0.018
+            * self.player.walk_amount;
+        let origin = self.player.pos + vec3(0.0, bob, 0.0);
+        let yaw = self.player.yaw;
+        let swing = (self.player.walk_phase.sin() * 0.62 * self.player.walk_amount)
+            .clamp(-0.85, 0.85);
+        let skin = [140, 96, 68, 255];
+        let shirt = [22, 60, 84, 255];
+        let pants = [30, 33, 42, 255];
+        let hair = [24, 15, 10, 255];
+        let boots = [16, 12, 9, 255];
+
+        // Pelvis, torso, head.
+        push_ellipsoid(
+            &mut vertices,
+            &mut indices,
+            origin,
+            yaw,
+            vec3(0.0, 0.84, 0.0),
+            vec3(0.19, 0.13, 0.15),
+            None,
+            0.0,
+            pants,
+        );
+        push_ellipsoid(
+            &mut vertices,
+            &mut indices,
+            origin,
+            yaw,
+            vec3(0.0, 1.13, 0.0),
+            vec3(0.25, 0.31, 0.15),
+            None,
+            0.0,
+            shirt,
+        );
+        push_ellipsoid(
+            &mut vertices,
+            &mut indices,
+            origin,
+            yaw,
+            vec3(0.0, 1.59, 0.0),
+            vec3(0.18, 0.21, 0.18),
+            None,
+            0.0,
+            skin,
+        );
+        push_ellipsoid(
+            &mut vertices,
+            &mut indices,
+            origin,
+            yaw,
+            vec3(0.0, 1.68, 0.015),
+            vec3(0.19, 0.12, 0.19),
+            None,
+            0.0,
+            hair,
+        );
+        push_ellipsoid(
+            &mut vertices,
+            &mut indices,
+            origin,
+            yaw,
+            vec3(0.0, 1.56, -0.17),
+            vec3(0.04, 0.05, 0.06),
+            None,
+            0.0,
+            skin,
+        );
+
+        // Limbs with a simple opposite-phase walk swing.
+        for side in [-1.0f32, 1.0] {
+            let shoulder = vec3(0.29 * side, 1.35, 0.0);
+            push_ellipsoid(
+                &mut vertices,
+                &mut indices,
+                origin,
+                yaw,
+                shoulder,
+                vec3(0.115, 0.12, 0.115),
+                None,
+                0.0,
+                shirt,
+            );
+            push_ellipsoid(
+                &mut vertices,
+                &mut indices,
+                origin,
+                yaw,
+                vec3(0.32 * side, 1.06, 0.0),
+                vec3(0.08, 0.28, 0.08),
+                Some(shoulder),
+                swing * side,
+                skin,
+            );
+            let hip = vec3(0.11 * side, 0.83, 0.0);
+            push_ellipsoid(
+                &mut vertices,
+                &mut indices,
+                origin,
+                yaw,
+                vec3(0.11 * side, 0.46, 0.0),
+                vec3(0.10, 0.38, 0.10),
+                Some(hip),
+                -swing * side,
+                pants,
+            );
+            push_ellipsoid(
+                &mut vertices,
+                &mut indices,
+                origin,
+                yaw,
+                vec3(0.11 * side, 0.08, -0.03),
+                vec3(0.105, 0.075, 0.15),
+                Some(hip),
+                -swing * side,
+                boots,
+            );
+        }
+
+        Mesh {
+            vertices,
+            indices,
+            texture: Some(self.texture.clone()),
         }
     }
 
@@ -1379,6 +1622,14 @@ impl Game {
         if is_key_pressed(KeyCode::F3) {
             settings.show_debug = !settings.show_debug;
         }
+        if is_key_pressed(KeyCode::V) {
+            self.third_person = !self.third_person;
+            self.notify(if self.third_person {
+                "Camara en tercera persona"
+            } else {
+                "Camara en primera persona"
+            });
+        }
 
         if self.menu_open || self.inventory_open {
             self.hit = None;
@@ -1533,15 +1784,15 @@ impl Game {
             self.reset_player();
         }
 
-        let eye = self.player.eye();
-        let dir = self.player.look_dir();
-        self.hit = self.world.raycast(eye, dir, 8.5);
+        let (aim_eye, aim_dir) = self.camera_pose();
+        let reach = if self.third_person { 12.5 } else { 8.5 };
+        self.hit = self.world.raycast(aim_eye, aim_dir, reach);
 
         let left = is_mouse_button_down(MouseButton::Left);
         if left && self.action_cooldown <= 0.0 {
             if let Some(hit) = self.hit {
                 let radius = settings.brush;
-                let center = hit.point + dir * (radius * 0.12);
+                let center = hit.point + aim_dir * (radius * 0.12);
                 let mined = self
                     .world
                     .dominant_substance(center, radius.min(2.4));
@@ -1706,12 +1957,11 @@ impl Game {
     }
 
     fn draw_scene(&self, settings: &Settings, materials: &Materials) {
-        let eye = self.player.eye();
+        let (eye, forward) = self.camera_pose();
         let sky = sky_info(settings, &self.world, eye);
         let sw = screen_width();
         let sh = screen_height();
 
-        let forward = self.player.look_dir();
         let right = forward.cross(vec3(0.0, 1.0, 0.0)).normalize_or_zero();
         let right = if right.length_squared() < 0.1 {
             vec3(1.0, 0.0, 0.0)
@@ -1800,6 +2050,12 @@ impl Game {
         // Player-built walls and floors share the terrain lighting.
         if !self.structure_mesh.vertices.is_empty() {
             draw_mesh(&self.structure_mesh);
+        }
+
+        // Visible avatar in third person.
+        if self.third_person {
+            let avatar = self.build_avatar_mesh();
+            draw_mesh(&avatar);
         }
 
         // ---- Water ----------------------------------------------------
@@ -1949,6 +2205,13 @@ impl Game {
             14.0,
             Color::new(0.62, 0.70, 0.69, 0.85),
         );
+        ui::right_text(
+            "V camara   |   G construir   |   R rotar",
+            sw - 22.0,
+            82.0,
+            14.0,
+            Color::new(0.62, 0.70, 0.69, 0.85),
+        );
 
         // Hotbar.
         let slot = 52.0;
@@ -2065,15 +2328,15 @@ impl Game {
             )
         };
         let mdims = measure_text(&mode, None, 14, 1.0);
-        draw_text(
+        ui::shadow_text(
             &mode,
             (sw - mdims.width) * 0.5,
             y0 - 42.0,
             14.0,
             if self.build_tool == BuildTool::Sphere {
-                Color::new(0.66, 0.73, 0.72, 0.92)
+                Color::new(0.72, 0.79, 0.78, 0.95)
             } else {
-                Color::new(0.98, 0.82, 0.44, 0.98)
+                Color::new(0.99, 0.84, 0.46, 1.0)
             },
         );
 
@@ -2084,12 +2347,12 @@ impl Game {
             if self.player.flying { "volando" } else { "caminando" }
         );
         let dims = measure_text(&name, None, 16, 1.0);
-        draw_text(
+        ui::shadow_text(
             &name,
             (sw - dims.width) * 0.5,
             y0 - 20.0,
             16.0,
-            Color::new(0.92, 0.90, 0.82, 0.95),
+            Color::new(0.94, 0.92, 0.84, 0.98),
         );
 
         // Toast.
@@ -2116,7 +2379,7 @@ impl Game {
 
         // Controls hint (bottom-left).
         ui::shadow_text(
-            "WASD mover  |  ESPACIO saltar  |  1-9 y 0 inventario  |  G construir  |  R rotar",
+            "WASD | ESPACIO | G construir | R rotar | V camara | 1-9 y 0 inventario",
             20.0,
             sh - 20.0,
             13.0,
@@ -2537,6 +2800,14 @@ impl Game {
             "INVERTIR RATON",
             &mut settings.invert_mouse,
         );
+        let mut third = self.third_person;
+        if self.ui.toggle(
+            Rect::new(left_x, py + 560.0, 330.0, 32.0),
+            "CAMARA EN TERCERA PERSONA",
+            &mut third,
+        ) {
+            self.third_person = third;
+        }
 
         if settings.pending_world_changes(&self.world) {
             ui::text_at(

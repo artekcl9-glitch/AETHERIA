@@ -186,6 +186,16 @@ pub struct BuildBox {
     pub half: Vec3,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct TreeData {
+    pub x: f32,
+    pub z: f32,
+    pub ground: f32,
+    pub height: f32,
+    pub radius: f32,
+    pub seed: u32,
+}
+
 pub struct World {
     pub params: WorldParams,
     pub density: Vec<f32>,
@@ -204,6 +214,8 @@ pub struct World {
     /// Columns touched by the brush. Their skirt is removed so a dry hole
     /// near the coast never shows phantom water.
     pub edited_mask: Vec<bool>,
+    /// Mesh-tree descriptors placed on the terrain.
+    pub trees: Vec<TreeData>,
 }
 
 impl World {
@@ -217,6 +229,7 @@ impl World {
             water_mask: vec![false; WORLD_X * WORLD_Z],
             water_render: vec![false; WORLD_X * WORLD_Z],
             edited_mask: vec![false; WORLD_X * WORLD_Z],
+            trees: Vec::new(),
         };
         world.generate();
         world.rebuild_water_render();
@@ -302,6 +315,7 @@ impl World {
         }
         self.water_mask.fill(false);
         self.water_render.fill(false);
+        self.generate_trees(true);
     }
 
     fn generate(&mut self) {
@@ -461,25 +475,72 @@ impl World {
             }
         }
 
-        self.plant_forest();
+        self.generate_trees(false);
     }
 
-    fn plant_forest(&mut self) {
+    fn generate_trees(&mut self, flat: bool) {
         let seed = self.params.seed;
         let sea = self.params.sea_level;
-        let mut rng = Rng::new(seed ^ 0x9e37_79b9);
-        let attempts = ((WORLD_X * WORLD_Z) as f32 / 165.0) as u32;
         let cx = WORLD_X as f32 * 0.5;
         let cz = WORLD_Z as f32 * 0.5;
+        let mut rng = Rng::new(seed ^ 0x9e37_79b9);
 
+        if flat {
+            let ground = (sea + 3.0).min(WORLD_Y as f32 - 4.0);
+            let heroes = [
+                (10.5f32, -7.5f32),
+                (14.0, 6.0),
+                (-11.0, 10.0),
+                (-13.0, -5.0),
+                (18.0, -11.0),
+                (5.0, 17.0),
+                (-18.0, 14.0),
+                (21.0, 15.0),
+            ];
+            for (dx, dz) in heroes {
+                let height = 6.5 + rng.next_f32() * 2.8;
+                let radius = 0.26 + rng.next_f32() * 0.13;
+                self.trees.push(TreeData {
+                    x: cx + dx,
+                    z: cz + dz,
+                    ground,
+                    height,
+                    radius,
+                    seed: rng.next_u32(),
+                });
+            }
+            for _ in 0..18 {
+                let a = rng.next_f32() * std::f32::consts::TAU;
+                let r = 13.0 + rng.next_f32() * 55.0;
+                let x = cx + a.cos() * r;
+                let z = cz + a.sin() * r;
+                if x < 4.0 || z < 4.0 || x > WORLD_X as f32 - 4.0 || z > WORLD_Z as f32 - 4.0 {
+                    continue;
+                }
+                let height = 5.5 + rng.next_f32() * 4.5;
+                let radius = 0.20 + rng.next_f32() * 0.17;
+                self.trees.push(TreeData {
+                    x,
+                    z,
+                    ground,
+                    height,
+                    radius,
+                    seed: rng.next_u32(),
+                });
+            }
+            return;
+        }
+
+        let attempts = ((WORLD_X * WORLD_Z) as f32 / 280.0) as u32;
         for _ in 0..attempts {
+            if self.trees.len() >= 80 {
+                break;
+            }
             let x = 7 + (rng.next_f32() * (WORLD_X as f32 - 14.0)) as usize;
             let z = 7 + (rng.next_f32() * (WORLD_Z as f32 - 14.0)) as usize;
-            // Keep a small open meadow around the world centre so the player
-            // never spawns inside a trunk or canopy.
             let dx = x as f32 - cx;
             let dz = z as f32 - cz;
-            if dx * dx + dz * dz < 9.0 * 9.0 {
+            if dx * dx + dz * dz < 10.0 * 10.0 {
                 continue;
             }
             let h = self.heights[x * WORLD_Z + z];
@@ -490,86 +551,25 @@ impl World {
             if forest < 0.50 && rng.next_f32() > 0.18 {
                 continue;
             }
-            let hx =
-                (self.heights[(x + 1) * WORLD_Z + z] - self.heights[(x - 1) * WORLD_Z + z])
-                    .abs();
-            let hz =
-                (self.heights[x * WORLD_Z + z + 1] - self.heights[x * WORLD_Z + z - 1])
-                    .abs();
+            let hx = (self.heights[(x + 1) * WORLD_Z + z]
+                - self.heights[(x - 1) * WORLD_Z + z])
+                .abs();
+            let hz = (self.heights[x * WORLD_Z + z + 1]
+                - self.heights[x * WORLD_Z + z - 1])
+                .abs();
             if hx + hz > 2.4 {
                 continue;
             }
-            let trunk = 3.8 + rng.next_f32() * 3.2;
-            self.plant_tree(x, z, h, trunk);
-        }
-    }
-
-    fn plant_tree(&mut self, x: usize, z: usize, h: f32, trunk: f32) {
-        let bx = x as f32 + 0.5;
-        let bz = z as f32 + 0.5;
-        let base_y = h.floor();
-        let top = (base_y + trunk).min(WORLD_Y as f32 - 3.0);
-
-        let min_x = (bx - 5.0).floor().max(1.0) as usize;
-        let max_x = (bx + 5.0).ceil().min((WORLD_X - 2) as f32) as usize;
-        let min_z = (bz - 5.0).floor().max(1.0) as usize;
-        let max_z = (bz + 5.0).ceil().min((WORLD_Z - 2) as f32) as usize;
-        let min_y = (base_y - 1.0).max(1.0) as usize;
-        let max_y = (top + 4.0).min((WORLD_Y - 2) as f32) as usize;
-
-        for gy in min_y..=max_y {
-            for gx in min_x..=max_x {
-                for gz in min_z..=max_z {
-                    let px = gx as f32;
-                    let py = gy as f32;
-                    let pz = gz as f32;
-                    let dx = px - bx;
-                    let dz = pz - bz;
-                    let horiz = (dx * dx + dz * dz).sqrt();
-
-                    // Trunk.
-                    if py <= top + 0.5 && horiz < 0.78 {
-                        let di = Self::didx(gx, gy, gz);
-                        self.density[di] = self.density[di].max((0.85 - horiz).min(0.8) + 0.1);
-                        if gy < WORLD_Y && gx > 0 && gz > 0 {
-                            self.substances[Self::cidx(gx, gy, gz)] = Substance::Wood.id();
-                        }
-                    }
-
-                    // Canopy: three overlapping organic blobs.
-                    let r1 = 1.75 + (value_noise2(0x7711, px * 0.5, pz * 0.5) - 0.5) * 0.55;
-                    let d1 = vec3(px, py, pz).distance(vec3(bx, top - 0.3, bz));
-                    let d2 = vec3(px, py, pz).distance(vec3(
-                        bx + (rng_side(seed_of(&self.params), x, z) * 0.9),
-                        top + 0.5,
-                        bz - 0.35,
-                    ));
-                    let d3 = vec3(px, py, pz)
-                        .distance(vec3(bx - 0.7, top + 0.9, bz + 0.65));
-                    let mut leaf = 0.0f32;
-                    if d1 < r1 {
-                        leaf = (r1 - d1).max(leaf);
-                    }
-                    if d2 < 1.45 {
-                        leaf = (1.45 - d2).max(leaf);
-                    }
-                    if d3 < 1.55 {
-                        leaf = (1.55 - d3).max(leaf);
-                    }
-                    if leaf > 0.0 {
-                        let di = Self::didx(gx, gy, gz);
-                        self.density[di] = self.density[di].max(leaf * 1.1);
-                        let ci = Self::cidx(gx, gy, gz);
-                        let current = self.substances[ci];
-                        if current == Substance::Air.id()
-                            || current == Substance::Wood.id()
-                            || current == Substance::Leaves.id()
-                        {
-                            self.substances[ci] = Substance::Leaves.id();
-                        }
-                    }
-                }
-            }
+            let height = 4.5 + rng.next_f32() * 4.0;
+            let radius = 0.18 + rng.next_f32() * 0.14;
+            self.trees.push(TreeData {
+                x: x as f32 + 0.5,
+                z: z as f32 + 0.5,
+                ground: h,
+                height,
+                radius,
+                seed: rng.next_u32(),
+            });
         }
     }
 
@@ -1042,14 +1042,6 @@ impl Rng {
     fn next_f32(&mut self) -> f32 {
         (self.next_u32() as f32) * (1.0 / (u32::MAX as f32))
     }
-}
-
-fn seed_of(params: &WorldParams) -> u32 {
-    params.seed
-}
-
-fn rng_side(seed: u32, x: usize, z: usize) -> f32 {
-    (value_noise2(seed ^ 0x51ab_33cd, x as f32 * 0.7, z as f32 * 0.7) - 0.5) * 2.0
 }
 
 #[cfg(test)]

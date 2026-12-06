@@ -7,7 +7,7 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 ![Vista del mundo plano](docs/mundo-dia.png)
 
 > **Modo plano temporal:** el mundo se genera ahora como una llanura de hierba,
-> sin colinas, cuevas, árboles ni agua, para probar la construcción. Se controla
+> sin colinas, cuevas ni agua, pero con un bosque de árboles de malla. Se controla
 > con `const FLAT_WORLD: bool = true;` al principio de `src/main.rs`; ponlo en
 > `false` para recuperar la generación natural.
 
@@ -18,11 +18,12 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
 - **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Pared**, **Piso**, **Cubeta de agua** y **Cubeta de lava** en su propia fila. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada, se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
 - **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
-- **Cubeta de lava**: vierte una piscina animada con shader propio de vetas incandescentes (por ahora sin flujo).
+- **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes.
+- **Árboles realistas**: troncos, ramas y racimos de hojas modelados con mallas suaves de más polígonos, no con densidad voxel. Aparecen en el mundo plano y en el natural.
 - **Rueda de herramientas** (`G`): menú circular interactivo con Pincel, Pared, Piso, Agua y Lava; se elige con el ratón.
 - **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
-- **Pantalla de inventario** (`E` o `I`): los 10 espacios de materia en grande, con nombre, cantidad y selección con un clic, más la fila de herramientas **Pincel / Pared / Piso / Cubeta de agua / Cubeta de lava**.
+- **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, con nombre, cantidad y selección con un clic, más la fila de herramientas **Pincel / Pared / Piso / Cubeta de agua / Cubeta de lava**.
 - **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
 - **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. Por ahora el juego arranca en **primera persona**; `V` activa la tercera persona con el avatar (también se cambia desde el menú).
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
@@ -32,7 +33,9 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 
 ![Piezas rectas: paredes y pisos](docs/piezas.png)
 
-![Agua con física y lava](docs/fluidos.png)
+![Árboles de malla](docs/arboles.png)
+
+![Agua y lava con física](docs/fluidos.png)
 
 ![Rueda de herramientas](docs/rueda.png)
 
@@ -135,11 +138,12 @@ voxel-realms/
 - El agua es una malla de gran extensión desplazada en el vertex shader y coloreada en el fragment shader. Las olas, la espuma y el brillo del sol también se calculan ahí.
 - Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar se hace una búsqueda local en 3D: si el hueco nuevo conecta por aire con una columna inundada, esa columna pasa a ser agua, se reconstruye la malla de agua y cae una cortina de gotas hasta el fondo. Si no hay conexión real, no aparece nada.
 - La malla de agua solo cubre columnas con agua (más una falda de 4 m bajo las playas, oculta por el terreno y recortada en las columnas editadas). Así la orilla se ve suave y los agujeros secos quedan completamente secos.
-- El **modo plano** rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y los árboles se desactivan.
+- El **modo plano** rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y el relieve natural se desactivan; los árboles se colocan como mallas sobre la llanura.
 - Las **piezas rectas** son cajas finas con giro de 90°. Se mallan con 6 caras y su collider se mantiene alineado a los ejes (AABB), por eso las paredes bloquean y los pisos sostienen al jugador sin simulación extra.
 - El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
 - El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
-- La **lava de cubeta** usa un disco con pared lateral y un material propio procedural (por ahora estática).
+- La **lava de cubeta** reutiliza la simulación de fluidos con parámetros de viscosidad: menos iteraciones, menor caudal, mayor profundidad mínima y borde más opaco. Se dibuja con su material procedural incandescente.
+- Los **árboles** son una malla independiente por árbol (cilindros para tronco y ramas, elipsoides para el follaje), con culling por distancia. Al no formar parte del campo de densidad, no se ven como bolas voxelizadas.
 - La **rueda** de herramientas es un menú radial de 5 sectores; el ratón elige la herramienta y `G`/`Esc` lo cierran.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
@@ -153,7 +157,8 @@ voxel-realms/
 - Corregida la orientación vertical del cielo: antes el eje Y del quad de pantalla estaba invertido y las nubes aparecían abajo; ahora el cénit y las nubes quedan arriba al mirar hacia arriba o al subir la cámara.
 - Inventario comprobado: 10 espacios de materia, con `0` mapeado al décimo, más las herramientas y cubetas separadas. Todos los contadores muestran `inf` en el modo de prueba.
 - Primera persona por defecto; tercera persona con avatar mediante `F5`. La rueda de herramientas se abre con `G` y el inventario con `E`.
-- Cubeta de agua probada: el agua cae, se extiende, se asienta y se desvanece en el borde; la lava usa su shader propio.
+- Cubeta de agua y lava probadas: ambas caen y se extienden; la lava fluye más despacio y queda más espesa.
+- Árboles de malla con tronco, ramas y follaje revisados visualmente en el mundo plano.
 - Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
 - `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).
 

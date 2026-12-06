@@ -259,6 +259,11 @@ fn load_materials() -> Materials {
                 cull_face: CullFace::Nothing,
                 depth_test: Comparison::Less,
                 depth_write: true,
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
                 ..Default::default()
             },
             uniforms: vec![
@@ -689,23 +694,15 @@ enum FluidKind {
     Lava,
 }
 
-#[derive(Clone, Copy)]
-struct FluidPool {
-    center: Vec3,
-    surface_y: f32,
-    radius: f32,
-    depth: f32,
-}
-
 // ---------------------------------------------------------------------------
-// Local heightfield water simulation (buckets)
+// Local heightfield fluid simulation (water and lava buckets)
 // ---------------------------------------------------------------------------
 
 const SIM_N: usize = 96;
 const SIM_CELL: f32 = 0.25;
-const SIM_MIN: f32 = 0.060;
 
-struct WaterSim {
+struct FluidSim {
+    kind: FluidKind,
     ox: f32,
     oz: f32,
     depth: Vec<f32>,
@@ -715,12 +712,13 @@ struct WaterSim {
     dirty: bool,
 }
 
-impl WaterSim {
-    fn new(target: Vec3, texture: &Texture2D) -> Self {
+impl FluidSim {
+    fn new(target: Vec3, texture: &Texture2D, kind: FluidKind) -> Self {
         let span = SIM_N as f32 * SIM_CELL;
         let ox = (target.x - span * 0.5).clamp(0.0, WORLD_X as f32 - span);
         let oz = (target.z - span * 0.5).clamp(0.0, WORLD_Z as f32 - span);
         let mut sim = Self {
+            kind,
             ox,
             oz,
             depth: vec![0.0; SIM_N * SIM_N],
@@ -733,8 +731,15 @@ impl WaterSim {
             },
             dirty: true,
         };
-        sim.add_water(target);
+        sim.add_fluid(target);
         sim
+    }
+
+    fn min_depth(&self) -> f32 {
+        match self.kind {
+            FluidKind::Water => 0.060,
+            FluidKind::Lava => 0.160,
+        }
     }
 
     fn contains(&self, p: Vec3) -> bool {
@@ -745,9 +750,11 @@ impl WaterSim {
             && p.z <= self.oz + span - 0.5
     }
 
-    fn add_water(&mut self, target: Vec3) {
-        let r = 1.45f32;
-        let volume = 0.55f32;
+    fn add_fluid(&mut self, target: Vec3) {
+        let (r, volume) = match self.kind {
+            FluidKind::Water => (1.45f32, 0.55f32),
+            FluidKind::Lava => (1.10f32, 0.90f32),
+        };
         for z in 0..SIM_N {
             for x in 0..SIM_N {
                 let cx = self.ox + (x as f32 + 0.5) * SIM_CELL;
@@ -825,19 +832,37 @@ impl WaterSim {
     }
 
     fn step(&mut self, world: &World, texture: &Texture2D, dt: f32) {
-        let iters = (dt * 30.0).clamp(1.0, 3.0) as usize;
+        let (iters, flow_rate, out_factor, max_flow, budget_factor, min_depth) =
+            match self.kind {
+                FluidKind::Water => (
+                    (dt * 30.0).clamp(1.0, 3.0) as usize,
+                    0.36,
+                    0.30,
+                    0.22,
+                    0.55,
+                    self.min_depth(),
+                ),
+                FluidKind::Lava => (
+                    (dt * 15.0).clamp(1.0, 2.0) as usize,
+                    0.14,
+                    0.22,
+                    0.09,
+                    0.35,
+                    self.min_depth(),
+                ),
+            };
         let mut any = false;
         for _ in 0..iters {
             let mut changed = false;
             for i in 0..SIM_N * SIM_N {
-                if !self.active[i] || self.depth[i] <= SIM_MIN {
+                if !self.active[i] || self.depth[i] <= min_depth {
                     continue;
                 }
                 self.ensure_floor(world, i);
                 let x = i % SIM_N;
                 let z = i / SIM_N;
                 let surf = self.floor[i] + self.depth[i];
-                let mut budget = self.depth[i] * 0.55;
+                let mut budget = self.depth[i] * budget_factor;
                 let neighbours = [
                     (x.wrapping_sub(1), z, x > 0),
                     (x + 1, z, x + 1 < SIM_N),
@@ -855,10 +880,10 @@ impl WaterSim {
                     if diff <= 0.008 {
                         continue;
                     }
-                    let flow = (diff * 0.36)
-                        .min(self.depth[i] * 0.30)
+                    let flow = (diff * flow_rate)
+                        .min(self.depth[i] * out_factor)
                         .min(budget)
-                        .min(0.22);
+                        .min(max_flow);
                     if flow <= 0.0002 {
                         continue;
                     }
@@ -869,7 +894,7 @@ impl WaterSim {
                     changed = true;
                     any = true;
                 }
-                if self.depth[i] < SIM_MIN * 0.5 {
+                if self.depth[i] < min_depth * 0.5 {
                     self.active[i] = false;
                 }
             }
@@ -935,13 +960,16 @@ impl WaterSim {
                 cedge[z * stride + x] = md;
             }
         }
+        let (color, min_alpha, fade_scale) = match self.kind {
+            FluidKind::Water => ([150, 205, 215, 255], 0.0f32, 1.5f32),
+            FluidKind::Lava => ([255, 110, 25, 255], 0.55f32, 1.2f32),
+        };
         let calpha = |x: usize, z: usize| -> u8 {
-            (((cedge[z * stride + x] - 0.35) / 1.5).clamp(0.0, 1.0) * 255.0)
-                as u8
+            let t = ((cedge[z * stride + x] - 0.35) / fade_scale).clamp(0.0, 1.0);
+            ((min_alpha + (1.0 - min_alpha) * t) * 255.0) as u8
         };
         let mut vertices: Vec<Vertex> = Vec::new();
         let mut indices: Vec<u16> = Vec::new();
-        let color = [150, 205, 215, 255];
         for z in 0..n {
             for x in 0..n {
                 let i = z * n + x;
@@ -1172,77 +1200,7 @@ fn push_box(
     }
 }
 
-/// Add a (optionally animated) ellipsoid to a mesh. Used for the player body,
-/// which keeps the smooth look instead of a blocky Minecraft avatar.
-fn push_fluid_pool(
-    vertices: &mut Vec<Vertex>,
-    indices: &mut Vec<u16>,
-    pool: &FluidPool,
-    lava: bool,
-) {
-    let segments = 28usize;
-    let color = if lava {
-        [255, 110, 25, 255]
-    } else {
-        [140, 205, 220, 255]
-    };
-    let y = pool.surface_y;
-    let r = pool.radius;
-    let base = vertices.len() as u16;
-
-    // Top disc (triangle fan), oriented upwards.
-    vertices.push(Vertex {
-        position: vec3(pool.center.x, y, pool.center.z),
-        uv: vec2(0.5, 0.5),
-        color,
-        normal: vec4(0.0, 1.0, 0.0, 0.0),
-    });
-    for i in 0..=segments {
-        let a = std::f32::consts::TAU * i as f32 / segments as f32;
-        let x = pool.center.x + a.cos() * r;
-        let z = pool.center.z + a.sin() * r;
-        vertices.push(Vertex {
-            position: vec3(x, y, z),
-            uv: vec2(a.cos() * 0.5 + 0.5, a.sin() * 0.5 + 0.5),
-            color,
-            normal: vec4(0.0, 1.0, 0.0, 0.0),
-        });
-    }
-    for i in 0..segments {
-        indices.extend_from_slice(&[
-            base,
-            base + 2 + i as u16,
-            base + 1 + i as u16,
-        ]);
-    }
-
-    // Side wall down to the ground.
-    let bottom = y - pool.depth;
-    for i in 0..segments {
-        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
-        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
-        let am = (a0 + a1) * 0.5;
-        let x0 = pool.center.x + a0.cos() * r;
-        let z0 = pool.center.z + a0.sin() * r;
-        let x1 = pool.center.x + a1.cos() * r;
-        let z1 = pool.center.z + a1.sin() * r;
-        let normal = vec3(am.cos(), 0.0, am.sin());
-        add_quad(
-            vertices,
-            indices,
-            [
-                vec3(x0, y, z0),
-                vec3(x0, bottom, z0),
-                vec3(x1, bottom, z1),
-                vec3(x1, y, z1),
-            ],
-            normal,
-            color,
-            0.0,
-        );
-    }
-}
-
+/// Add a smooth ellipsoid to a mesh (avatar body and tree foliage).
 fn push_ellipsoid(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u16>,
@@ -1254,8 +1212,8 @@ fn push_ellipsoid(
     swing: f32,
     color: [u8; 4],
 ) {
-    const STACKS: usize = 8;
-    const SLICES: usize = 12;
+    const STACKS: usize = 10;
+    const SLICES: usize = 16;
     if vertices.len() + (STACKS + 1) * (SLICES + 1) > 60_000 {
         return;
     }
@@ -1314,6 +1272,159 @@ fn push_ellipsoid(
     }
 }
 
+fn push_cylinder(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    base: Vec3,
+    top: Vec3,
+    r0: f32,
+    r1: f32,
+    color: [u8; 4],
+    mat: f32,
+    sides: usize,
+) {
+    let axis = (top - base).normalize_or_zero();
+    if axis.length_squared() < 0.1 {
+        return;
+    }
+    let helper = if axis.y.abs() < 0.9 {
+        vec3(0.0, 1.0, 0.0)
+    } else {
+        vec3(1.0, 0.0, 0.0)
+    };
+    let u = axis.cross(helper).normalize_or_zero();
+    let w = axis.cross(u).normalize_or_zero();
+    for i in 0..sides {
+        let a0 = std::f32::consts::TAU * i as f32 / sides as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / sides as f32;
+        let d0 = u * a0.cos() + w * a0.sin();
+        let d1 = u * a1.cos() + w * a1.sin();
+        let p0 = base + d0 * r0;
+        let p1 = base + d1 * r0;
+        let q0 = top + d0 * r1;
+        let q1 = top + d1 * r1;
+        let normal = (d0 + d1).normalize_or_zero();
+        add_quad(
+            vertices,
+            indices,
+            [p0, p1, q1, q0],
+            normal,
+            color,
+            mat,
+        );
+    }
+}
+
+fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u16> = Vec::new();
+    let mut state = tree
+        .seed
+        .wrapping_mul(747_796_405)
+        .wrapping_add(2_891_336_453)
+        | 1;
+    let mut rnd = move || {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        (state as f32) / (u32::MAX as f32)
+    };
+    let u8c = |c: Vec3| {
+        [
+            (c.x.clamp(0.0, 1.0) * 255.0) as u8,
+            (c.y.clamp(0.0, 1.0) * 255.0) as u8,
+            (c.z.clamp(0.0, 1.0) * 255.0) as u8,
+            255,
+        ]
+    };
+    let wood = u8c(Substance::Wood.base_color());
+    let leaf = Substance::Leaves.base_color();
+
+    let base = vec3(tree.x, tree.ground - 0.5, tree.z);
+    let lean = vec3((rnd() - 0.5) * 0.7, 0.0, (rnd() - 0.5) * 0.7);
+    let top = vec3(tree.x, tree.ground + tree.height, tree.z) + lean;
+    push_cylinder(
+        &mut vertices,
+        &mut indices,
+        base,
+        top,
+        tree.radius,
+        tree.radius * 0.5,
+        wood,
+        7.0,
+        10,
+    );
+
+    let mut tips = vec![top];
+    let branches = 4 + (rnd() * 2.0) as usize;
+    for i in 0..branches {
+        let t = 0.55 + rnd() * 0.22;
+        let start = base.lerp(top, t);
+        let a = std::f32::consts::TAU * i as f32 / branches as f32 + rnd() * 0.8;
+        let dir = vec3(a.cos() * 0.9, 0.45 + rnd() * 0.55, a.sin() * 0.9)
+            .normalize_or_zero();
+        let len = 1.2 + rnd() * 1.1;
+        let end = start + dir * len;
+        push_cylinder(
+            &mut vertices,
+            &mut indices,
+            start,
+            end,
+            tree.radius * 0.45,
+            tree.radius * 0.14,
+            wood,
+            7.0,
+            8,
+        );
+        tips.push(end);
+    }
+
+    for (ti, tip) in tips.iter().enumerate() {
+        let clusters = if ti == 0 { 5 } else { 3 };
+        for _ in 0..clusters {
+            let c = *tip
+                + vec3(
+                    (rnd() - 0.5) * 2.2,
+                    (rnd() - 0.25) * 1.2,
+                    (rnd() - 0.5) * 2.2,
+                );
+            let r = 0.55 + rnd() * 0.55;
+            let radii = vec3(r, r * (0.78 + rnd() * 0.28), r);
+            let tint = 0.80 + rnd() * 0.40;
+            let col = u8c(leaf * tint);
+            let start = vertices.len();
+            push_ellipsoid(
+                &mut vertices,
+                &mut indices,
+                Vec3::ZERO,
+                0.0,
+                c,
+                radii,
+                None,
+                0.0,
+                col,
+            );
+            for v in &mut vertices[start..] {
+                v.normal.w = 8.0;
+            }
+        }
+    }
+
+    Mesh {
+        vertices,
+        indices,
+        texture: Some(texture.clone()),
+    }
+}
+
+fn build_tree_meshes(world: &World, texture: &Texture2D) -> Vec<Mesh> {
+    world
+        .trees
+        .iter()
+        .map(|tree| build_tree_mesh(tree, texture))
+        .collect()
+}
+
 // ---------------------------------------------------------------------------
 // Game
 // ---------------------------------------------------------------------------
@@ -1321,6 +1432,7 @@ fn push_ellipsoid(
 struct Game {
     world: World,
     meshes: HashMap<IVec3, Vec<Mesh>>,
+    tree_meshes: Vec<Mesh>,
     dirty: HashSet<IVec3>,
     player: Player,
     water_mesh: Mesh,
@@ -1344,9 +1456,7 @@ struct Game {
     piece_rotation: i32,
     structures: Vec<Structure>,
     structure_mesh: Mesh,
-    fluid_lava_mesh: Mesh,
-    fluids: Vec<FluidPool>,
-    water_sims: Vec<WaterSim>,
+    fluid_sims: Vec<FluidSim>,
     wheel_open: bool,
     third_person: bool,
 
@@ -1374,6 +1484,7 @@ impl Game {
         let mut player = Player::new(safe);
         player.flying = false;
         let water_mesh = mesher::build_water_mesh(&world, texture);
+        let tree_meshes = build_tree_meshes(&world, texture);
 
         let screenshot = std::env::var("AETHERIA_SCREENSHOT").ok();
         let screenshot_frame = std::env::var("AETHERIA_FRAMES")
@@ -1426,6 +1537,7 @@ impl Game {
         Self {
             world,
             meshes,
+            tree_meshes,
             dirty: HashSet::new(),
             player,
             water_mesh,
@@ -1453,13 +1565,7 @@ impl Game {
                 indices: Vec::new(),
                 texture: Some(texture.clone()),
             },
-            fluid_lava_mesh: Mesh {
-                vertices: Vec::new(),
-                indices: Vec::new(),
-                texture: Some(texture.clone()),
-            },
-            fluids: Vec::new(),
-            water_sims: Vec::new(),
+            fluid_sims: Vec::new(),
             wheel_open: false,
             third_person: start_third_person,
             screenshot,
@@ -1957,66 +2063,36 @@ impl Game {
     }
 
     fn place_fluid(&mut self, hit: &world::RayHit, kind: FluidKind) {
-        if kind == FluidKind::Water {
-            self.place_water(hit);
-            return;
-        }
-        let (center, surface_y, radius) = self.fluid_surface(hit);
-        // Replace a lava pool in the same spot instead of stacking discs.
-        self.fluids.retain(|p| {
-            !((p.center.x - center.x).abs() < 0.55
-                && (p.center.z - center.z).abs() < 0.55)
-        });
-        self.fluids.push(FluidPool {
-            center,
-            surface_y,
-            radius,
-            depth: 0.45,
-        });
-        self.rebuild_fluids();
-        self.notify("Cubeta de lava vertida");
-        self.place_cooldown = 0.25;
-    }
-
-    fn place_water(&mut self, hit: &world::RayHit) {
-        let target = hit.point;
+        let (center, _, _) = self.fluid_surface(hit);
         if let Some(sim) = self
-            .water_sims
+            .fluid_sims
             .iter_mut()
-            .find(|sim| sim.contains(target))
+            .find(|sim| sim.kind == kind && sim.contains(center))
         {
-            sim.add_water(target);
+            sim.add_fluid(center);
         } else {
-            self.water_sims
-                .push(WaterSim::new(target, &self.texture));
+            self.fluid_sims
+                .push(FluidSim::new(center, &self.texture, kind));
         }
-        self.spawn_splash(
-            vec3(target.x, target.y + 0.45, target.z),
-            24,
-            2.4,
-            false,
-        );
-        self.notify("Cubeta de agua vertida");
+        if kind == FluidKind::Water {
+            self.spawn_splash(
+                vec3(center.x, center.y + 0.45, center.z),
+                24,
+                2.4,
+                false,
+            );
+        }
+        self.notify(match kind {
+            FluidKind::Water => "Cubeta de agua vertida",
+            FluidKind::Lava => "Cubeta de lava vertida",
+        });
         self.place_cooldown = 0.25;
     }
 
-    fn update_water_sims(&mut self, dt: f32) {
-        for sim in &mut self.water_sims {
+    fn update_fluid_sims(&mut self, dt: f32) {
+        for sim in &mut self.fluid_sims {
             sim.step(&self.world, &self.texture, dt);
         }
-    }
-
-    fn rebuild_fluids(&mut self) {
-        let mut lv: Vec<Vertex> = Vec::new();
-        let mut li: Vec<u16> = Vec::new();
-        for p in &self.fluids {
-            push_fluid_pool(&mut lv, &mut li, p, true);
-        }
-        self.fluid_lava_mesh = Mesh {
-            vertices: lv,
-            indices: li,
-            texture: Some(self.texture.clone()),
-        };
     }
 
     fn draw_build_preview(&self) {
@@ -2450,7 +2526,7 @@ impl Game {
 
         self.stream_meshes(settings);
         self.update_water_fx(dt);
-        self.update_water_sims(dt);
+        self.update_fluid_sims(dt);
 
         self.draw_scene(settings, materials);
         self.draw_hud(settings, inventory);
@@ -2711,7 +2787,7 @@ impl Game {
     }
 
     fn mark_dirty(&mut self, min: Vec3, max: Vec3) {
-        for sim in &mut self.water_sims {
+        for sim in &mut self.fluid_sims {
             sim.invalidate(min, max);
         }
         let c0 = (min / CHUNK_SIZE as f32).floor().as_ivec3() - ivec3(1, 1, 1);
@@ -2881,6 +2957,14 @@ impl Game {
             }
         }
 
+        // Mesh trees (real trunks, branches and foliage clusters).
+        for (tree, mesh) in self.world.trees.iter().zip(self.tree_meshes.iter()) {
+            let d2 = (vec3(tree.x, tree.ground, tree.z) - eye).length_squared();
+            if d2 <= radius2 {
+                draw_mesh(mesh);
+            }
+        }
+
         // Player-built walls and floors share the terrain lighting.
         if !self.structure_mesh.vertices.is_empty() {
             draw_mesh(&self.structure_mesh);
@@ -2892,8 +2976,12 @@ impl Game {
             draw_mesh(&avatar);
         }
 
-        // ---- Lava pools ----------------------------------------------
-        if !self.fluid_lava_mesh.vertices.is_empty() {
+        // ---- Lava ----------------------------------------------------
+        if self
+            .fluid_sims
+            .iter()
+            .any(|sim| sim.kind == FluidKind::Lava && !sim.mesh.vertices.is_empty())
+        {
             gl_use_material(&materials.lava);
             materials.lava.set_uniform("u_camera_pos", eye);
             materials.lava.set_uniform("u_fog_color", sky.fog_color);
@@ -2903,7 +2991,11 @@ impl Game {
             );
             materials.lava.set_uniform("u_exposure", settings.exposure);
             materials.lava.set_uniform("u_time", self.elapsed);
-            draw_mesh(&self.fluid_lava_mesh);
+            for sim in &self.fluid_sims {
+                if sim.kind == FluidKind::Lava && !sim.mesh.vertices.is_empty() {
+                    draw_mesh(&sim.mesh);
+                }
+            }
         }
 
         // ---- Water ----------------------------------------------------
@@ -2928,8 +3020,8 @@ impl Game {
                 draw_mesh(&self.water_mesh);
             }
             materials.water.set_uniform("u_wave_scale", 0.08f32);
-            for sim in &self.water_sims {
-                if !sim.mesh.vertices.is_empty() {
+            for sim in &self.fluid_sims {
+                if sim.kind == FluidKind::Water && !sim.mesh.vertices.is_empty() {
                     draw_mesh(&sim.mesh);
                 }
             }
@@ -3608,7 +3700,7 @@ impl Game {
         );
         if FLAT_WORLD {
             ui::text_at(
-                "MODO PLANO TEMPORAL: la generacion natural y el agua estan desactivados.",
+                "MODO PLANO TEMPORAL: generacion natural y agua desactivados; arboles de malla presentes.",
                 px + 41.0,
                 py + 94.0,
                 13.0,

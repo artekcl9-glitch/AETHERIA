@@ -3,6 +3,7 @@ precision highp float;
 
 varying vec3 v_world;
 varying float v_dist;
+varying float v_alpha;
 
 uniform vec3 u_camera_pos;
 uniform vec3 u_fog_color;
@@ -51,5 +52,5 @@ void main() {
     col *= u_exposure;
     col = (col * (2.51 * col + 0.03)) / (col * (2.43 * col + 0.59) + 0.14);
     col = pow(max(col, vec3(0.0)), vec3(1.0 / 2.2));
-    gl_FragColor = vec4(col, 1.0);
+    gl_FragColor = vec4(col, v_alpha);
 }

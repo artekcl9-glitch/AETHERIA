@@ -13,6 +13,7 @@ uniform float u_time;
 
 varying vec3 v_world;
 varying float v_dist;
+varying float v_alpha;
 
 void main() {
     vec4 wp = Model * vec4(position, 1.0);
@@ -20,5 +21,6 @@ void main() {
           + sin(wp.z * 0.90 - u_time * 1.05) * 0.012;
     v_world = wp.xyz;
     v_dist = length(wp.xyz - u_camera_pos);
+    v_alpha = color0.a / 255.0;
     gl_Position = Projection * wp;
 }

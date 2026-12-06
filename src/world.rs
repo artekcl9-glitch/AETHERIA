@@ -150,6 +150,9 @@ pub struct WorldParams {
     pub amplitude: f32,
     pub caves: f32,
     pub overhang: f32,
+    /// Temporary development mode: a perfectly flat grass plane, no caves,
+    /// hills, trees or water.
+    pub flat: bool,
 }
 
 impl Default for WorldParams {
@@ -160,6 +163,7 @@ impl Default for WorldParams {
             amplitude: 1.0,
             caves: 1.0,
             overhang: 3.6,
+            flat: false,
         }
     }
 }
@@ -176,11 +180,19 @@ pub struct RayHit {
     pub distance: f32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BuildBox {
+    pub center: Vec3,
+    pub half: Vec3,
+}
+
 pub struct World {
     pub params: WorldParams,
     pub density: Vec<f32>,
     pub substances: Vec<u8>,
     pub heights: Vec<f32>,
+    /// Collision boxes for player-built walls/floors.
+    pub build_boxes: Vec<BuildBox>,
     /// Per-column flag: does this column hold open water at sea level?
     /// Starts with the natural ocean/lakes and grows when a dig connects
     /// a new cavity to the water. Dry holes therefore stay dry.
@@ -201,6 +213,7 @@ impl World {
             density: vec![0.0; DIM_X * DIM_Y * DIM_Z],
             substances: vec![Substance::Air.id(); WORLD_X * WORLD_Y * WORLD_Z],
             heights: vec![0.0; WORLD_X * WORLD_Z],
+            build_boxes: Vec::new(),
             water_mask: vec![false; WORLD_X * WORLD_Z],
             water_render: vec![false; WORLD_X * WORLD_Z],
             edited_mask: vec![false; WORLD_X * WORLD_Z],
@@ -252,7 +265,50 @@ impl World {
         h.clamp(2.0, WORLD_Y as f32 - 6.0)
     }
 
+    fn generate_flat(&mut self) {
+        let sea = self.params.sea_level;
+        let ground = (sea + 3.0).min(WORLD_Y as f32 - 4.0);
+        for x in 0..WORLD_X {
+            for z in 0..WORLD_Z {
+                self.heights[x * WORLD_Z + z] = ground;
+            }
+        }
+        for y in 0..DIM_Y {
+            let yf = y as f32;
+            for x in 0..DIM_X {
+                for z in 0..DIM_Z {
+                    let idx = Self::didx(x, y, z);
+                    self.density[idx] = if y == 0 { 2.0 } else { ground - yf };
+                }
+            }
+        }
+        for x in 0..WORLD_X {
+            for z in 0..WORLD_Z {
+                for y in 0..WORLD_Y {
+                    let yc = y as f32 + 0.5;
+                    if yc >= ground {
+                        break;
+                    }
+                    let sub = if yc >= ground - 1.0 {
+                        Substance::Grass
+                    } else if yc >= ground - 4.0 {
+                        Substance::Dirt
+                    } else {
+                        Substance::Stone
+                    };
+                    self.substances[Self::cidx(x, y, z)] = sub.id();
+                }
+            }
+        }
+        self.water_mask.fill(false);
+        self.water_render.fill(false);
+    }
+
     fn generate(&mut self) {
+        if self.params.flat {
+            self.generate_flat();
+            return;
+        }
         let seed = self.params.seed;
         let sea = self.params.sea_level;
         let amp = self.params.amplitude;
@@ -999,6 +1055,21 @@ fn rng_side(seed: u32, x: usize, z: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flat_world_is_flat() {
+        let params = WorldParams {
+            flat: true,
+            ..WorldParams::default()
+        };
+        let world = World::new(params);
+        let sea = world.params.sea_level;
+        let ground = (sea + 3.0).min(WORLD_Y as f32 - 4.0);
+        for &h in &world.heights {
+            assert!((h - ground).abs() < 1e-4, "flat world height mismatch");
+        }
+        assert!(!world.water_mask.iter().any(|&w| w));
+    }
 
     #[test]
     fn dry_hole_stays_dry() {

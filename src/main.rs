@@ -24,6 +24,10 @@ use world::{
     World, WorldParams, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SIZE, WORLD_X, WORLD_Z,
 };
 
+/// Temporary development switch: always generate a flat plain, which is handy
+/// for testing building pieces. Set to `false` to recover the natural world.
+const FLAT_WORLD: bool = true;
+
 fn window_conf() -> Conf {
     Conf {
         window_title: "AETHERIA - mundos libres".to_owned(),
@@ -77,7 +81,7 @@ impl Default for Settings {
             gravity: 21.0,
             brush: 1.6,
             // Touchpads produce much smaller deltas than a gaming mouse.
-            sensitivity: 0.0100,
+            sensitivity: 0.1000,
             invert_mouse: false,
             show_debug: false,
         }
@@ -92,6 +96,7 @@ impl Settings {
             amplitude: self.amplitude,
             caves: self.caves,
             overhang: self.overhang,
+            flat: FLAT_WORLD,
         }
     }
 
@@ -622,6 +627,159 @@ struct Waterfall {
 }
 
 // ---------------------------------------------------------------------------
+// Build pieces
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BuildTool {
+    Sphere,
+    Wall,
+    Floor,
+}
+
+impl BuildTool {
+    fn label(self) -> &'static str {
+        match self {
+            BuildTool::Sphere => "Esfera",
+            BuildTool::Wall => "Pared",
+            BuildTool::Floor => "Piso",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            BuildTool::Sphere => BuildTool::Wall,
+            BuildTool::Wall => BuildTool::Floor,
+            BuildTool::Floor => BuildTool::Sphere,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Structure {
+    center: Vec3,
+    /// Half extents in the piece's local space (before yaw).
+    half: Vec3,
+    yaw: f32,
+    substance: Substance,
+}
+
+#[inline]
+fn rotate_y(p: Vec3, yaw: f32) -> Vec3 {
+    let (s, c) = yaw.sin_cos();
+    vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c)
+}
+
+fn add_quad(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    q: [Vec3; 4],
+    normal: Vec3,
+    color: [u8; 4],
+    mat: f32,
+) {
+    if vertices.len() + 4 > 60_000 {
+        return;
+    }
+    let base = vertices.len() as u16;
+    for p in q {
+        vertices.push(Vertex {
+            position: p,
+            uv: vec2(0.0, 0.0),
+            color,
+            normal: vec4(normal.x, normal.y, normal.z, mat),
+        });
+    }
+    let face = (q[1] - q[0]).cross(q[2] - q[0]);
+    if face.dot(normal) >= 0.0 {
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    } else {
+        indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+    }
+}
+
+fn push_box(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    center: Vec3,
+    half: Vec3,
+    yaw: f32,
+    substance: Substance,
+) {
+    let tint = substance.base_color() * 1.10;
+    let color = [
+        (tint.x.clamp(0.0, 1.0) * 255.0) as u8,
+        (tint.y.clamp(0.0, 1.0) * 255.0) as u8,
+        (tint.z.clamp(0.0, 1.0) * 255.0) as u8,
+        255,
+    ];
+    let mat = substance.id() as f32;
+    let p = |sx: f32, sy: f32, sz: f32| {
+        center + rotate_y(vec3(sx * half.x, sy * half.y, sz * half.z), yaw)
+    };
+    let n = |nx: f32, ny: f32, nz: f32| rotate_y(vec3(nx, ny, nz), yaw);
+    let faces: [([Vec3; 4], Vec3); 6] = [
+        (
+            [
+                p(-1.0, -1.0, -1.0),
+                p(1.0, -1.0, -1.0),
+                p(1.0, 1.0, -1.0),
+                p(-1.0, 1.0, -1.0),
+            ],
+            n(0.0, 0.0, -1.0),
+        ),
+        (
+            [
+                p(-1.0, -1.0, 1.0),
+                p(-1.0, 1.0, 1.0),
+                p(1.0, 1.0, 1.0),
+                p(1.0, -1.0, 1.0),
+            ],
+            n(0.0, 0.0, 1.0),
+        ),
+        (
+            [
+                p(-1.0, -1.0, -1.0),
+                p(-1.0, 1.0, -1.0),
+                p(-1.0, 1.0, 1.0),
+                p(-1.0, -1.0, 1.0),
+            ],
+            n(-1.0, 0.0, 0.0),
+        ),
+        (
+            [
+                p(1.0, -1.0, -1.0),
+                p(1.0, -1.0, 1.0),
+                p(1.0, 1.0, 1.0),
+                p(1.0, 1.0, -1.0),
+            ],
+            n(1.0, 0.0, 0.0),
+        ),
+        (
+            [
+                p(-1.0, -1.0, -1.0),
+                p(1.0, -1.0, -1.0),
+                p(1.0, -1.0, 1.0),
+                p(-1.0, -1.0, 1.0),
+            ],
+            n(0.0, -1.0, 0.0),
+        ),
+        (
+            [
+                p(-1.0, 1.0, -1.0),
+                p(-1.0, 1.0, 1.0),
+                p(1.0, 1.0, 1.0),
+                p(1.0, 1.0, -1.0),
+            ],
+            n(0.0, 1.0, 0.0),
+        ),
+    ];
+    for (q, normal) in faces {
+        add_quad(vertices, indices, q, normal, color, mat);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Game
 // ---------------------------------------------------------------------------
 
@@ -647,6 +805,10 @@ struct Game {
     particles: Vec<Particle>,
     waterfalls: Vec<Waterfall>,
     splash_timer: f32,
+    build_tool: BuildTool,
+    piece_rotation: i32,
+    structures: Vec<Structure>,
+    structure_mesh: Mesh,
 
     screenshot: Option<String>,
     screenshot_frame: u64,
@@ -740,6 +902,14 @@ impl Game {
             particles: Vec::new(),
             waterfalls: Vec::new(),
             splash_timer: 0.0,
+            build_tool: BuildTool::Sphere,
+            piece_rotation: 0,
+            structures: Vec::new(),
+            structure_mesh: Mesh {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                texture: Some(texture.clone()),
+            },
             screenshot,
             screenshot_frame,
             force_menu_frame,
@@ -783,6 +953,123 @@ impl Game {
 
     fn rebuild_water(&mut self) {
         self.water_mesh = mesher::build_water_mesh(&self.world, &self.texture);
+    }
+
+    /// World transform for the piece currently selected in the build tool.
+    fn piece_placement(&self, hit: &world::RayHit) -> Option<(Vec3, Vec3, f32)> {
+        let yaw = self.piece_rotation as f32 * std::f32::consts::FRAC_PI_2;
+        let cx = (hit.point.x * 2.0).round() * 0.5;
+        let cz = (hit.point.z * 2.0).round() * 0.5;
+        match self.build_tool {
+            BuildTool::Sphere => None,
+            BuildTool::Wall => {
+                let half = vec3(2.0, 1.5, 0.075);
+                Some((vec3(cx, hit.point.y + half.y + 0.02, cz), half, yaw))
+            }
+            BuildTool::Floor => {
+                let half = vec3(2.0, 0.06, 1.5);
+                Some((vec3(cx, hit.point.y + half.y + 0.02, cz), half, yaw))
+            }
+        }
+    }
+
+    fn rebuild_structures(&mut self) {
+        let mut vertices: Vec<Vertex> = Vec::new();
+        let mut indices: Vec<u16> = Vec::new();
+        for s in &self.structures {
+            push_box(
+                &mut vertices,
+                &mut indices,
+                s.center,
+                s.half,
+                s.yaw,
+                s.substance,
+            );
+        }
+        self.structure_mesh = Mesh {
+            vertices,
+            indices,
+            texture: Some(self.texture.clone()),
+        };
+    }
+
+    fn place_piece(&mut self, hit: &world::RayHit, inventory: &mut Inventory) {
+        let stack = inventory.selected_stack();
+        if stack.count == 0 {
+            self.notify("Ese espacio del inventario esta vacio");
+            self.place_cooldown = 0.35;
+            return;
+        }
+        if let Some((center, half, yaw)) = self.piece_placement(hit) {
+            self.structures.push(Structure {
+                center,
+                half,
+                yaw,
+                substance: stack.substance,
+            });
+            // Rotations are multiples of 90°, so the collider stays axis-aligned.
+            let aabb_half = if self.piece_rotation % 2 == 0 {
+                half
+            } else {
+                vec3(half.z, half.y, half.x)
+            };
+            self.world.build_boxes.push(world::BuildBox {
+                center,
+                half: aabb_half,
+            });
+            self.rebuild_structures();
+            inventory.consume_selected();
+            self.notify(format!(
+                "{} de {}  ({} grados)",
+                self.build_tool.label(),
+                stack.substance.name(),
+                self.piece_rotation * 90
+            ));
+            self.place_cooldown = 0.20;
+        }
+    }
+
+    fn draw_build_preview(&self) {
+        if self.build_tool == BuildTool::Sphere {
+            return;
+        }
+        let Some(hit) = self.hit else {
+            return;
+        };
+        let Some((center, half, yaw)) = self.piece_placement(&hit) else {
+            return;
+        };
+        let p = |sx: f32, sy: f32, sz: f32| {
+            center + rotate_y(vec3(sx * half.x, sy * half.y, sz * half.z), yaw)
+        };
+        let corners = [
+            p(-1.0, -1.0, -1.0),
+            p(1.0, -1.0, -1.0),
+            p(1.0, -1.0, 1.0),
+            p(-1.0, -1.0, 1.0),
+            p(-1.0, 1.0, -1.0),
+            p(1.0, 1.0, -1.0),
+            p(1.0, 1.0, 1.0),
+            p(-1.0, 1.0, 1.0),
+        ];
+        let edges = [
+            (0, 1),
+            (1, 2),
+            (2, 3),
+            (3, 0),
+            (4, 5),
+            (5, 6),
+            (6, 7),
+            (7, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        let col = Color::new(1.0, 0.84, 0.34, 0.95);
+        for (a, b) in edges {
+            draw_line_3d(corners[a], corners[b], col);
+        }
     }
 
     /// First solid height below the sea surface, used as the waterfall target.
@@ -999,6 +1286,42 @@ impl Game {
                 self.set_inventory(true);
             }
         }
+        // Validation helper: drop a few rotatable pieces in front of the player.
+        if std::env::var("AETHERIA_BUILD").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let side = vec3(yaw.cos(), 0.0, yaw.sin());
+            let base = p + f * 5.0;
+            let ground = self.world.surface_height(base.x, base.z);
+            let mk = |point: Vec3| world::RayHit {
+                point,
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            inventory.select(2);
+            self.build_tool = BuildTool::Wall;
+            self.piece_rotation = 0;
+            self.place_piece(&mk(vec3(base.x, ground, base.z)), inventory);
+            inventory.select(3);
+            self.build_tool = BuildTool::Wall;
+            self.piece_rotation = 1;
+            self.place_piece(
+                &mk(vec3(base.x + side.x * 4.0, ground, base.z + side.z * 4.0)),
+                inventory,
+            );
+            inventory.select(4);
+            self.build_tool = BuildTool::Floor;
+            self.piece_rotation = 0;
+            self.place_piece(
+                &mk(vec3(base.x - side.x * 3.5, ground, base.z - side.z * 3.5)),
+                inventory,
+            );
+            self.build_tool = BuildTool::Wall;
+            self.piece_rotation = 0;
+            self.notify("Piezas de prueba colocadas");
+        }
         // Validation helper: pour water into the sea in front of the camera.
         if std::env::var("AETHERIA_FX").is_ok() && self.frame == 8 {
             let sea = self.world.params.sea_level;
@@ -1134,6 +1457,17 @@ impl Game {
                 "Vuelo desactivado"
             });
         }
+        if is_key_pressed(KeyCode::G) {
+            self.build_tool = self.build_tool.next();
+            self.notify(format!("Modo de construccion: {}", self.build_tool.label()));
+        }
+        if is_key_pressed(KeyCode::R) {
+            self.piece_rotation = (self.piece_rotation + 1) % 4;
+            self.notify(format!(
+                "Rotacion de la pieza: {} grados",
+                self.piece_rotation * 90
+            ));
+        }
 
         let yaw = self.player.yaw;
         let forward = vec3(yaw.sin(), 0.0, -yaw.cos());
@@ -1245,29 +1579,34 @@ impl Game {
         let right_click = is_mouse_button_down(MouseButton::Right);
         if right_click && self.place_cooldown <= 0.0 {
             if let Some(hit) = self.hit {
-                let stack = inventory.selected_stack();
-                if stack.count > 0 {
-                    let radius = settings.brush;
-                    let center =
-                        hit.point + hit.normal * (radius * 0.70 + 0.22);
-                    let in_water = center.y < sea + 1.0
-                        && self.world.is_wet_column(center.x, center.z);
-                    let (min, max) =
-                        self.world.edit_sphere(center, radius, true, stack.substance);
-                    if in_water {
-                        self.spawn_splash(hit.point + hit.normal * 0.2, 8, 1.8, false);
+                if self.build_tool == BuildTool::Sphere {
+                    let stack = inventory.selected_stack();
+                    if stack.count > 0 {
+                        let radius = settings.brush;
+                        let center =
+                            hit.point + hit.normal * (radius * 0.70 + 0.22);
+                        let in_water = center.y < sea + 1.0
+                            && self.world.is_wet_column(center.x, center.z);
+                        let (min, max) =
+                            self.world.edit_sphere(center, radius, true, stack.substance);
+                        if in_water {
+                            self.spawn_splash(hit.point + hit.normal * 0.2, 8, 1.8, false);
+                        }
+                        if self.world.mark_edited(min, max) {
+                            self.rebuild_water();
+                        }
+                        self.mark_dirty(min, max);
+                        inventory.consume_selected();
+                        self.notify(format!("Colocando {}", stack.substance.name()));
+                        self.place_cooldown = 0.20;
+                        self.hit = None;
+                    } else {
+                        self.notify("Ese espacio del inventario esta vacio");
+                        self.place_cooldown = 0.35;
                     }
-                    if self.world.mark_edited(min, max) {
-                        self.rebuild_water();
-                    }
-                    self.mark_dirty(min, max);
-                    inventory.consume_selected();
-                    self.notify(format!("Colocando {}", stack.substance.name()));
-                    self.place_cooldown = 0.20;
-                    self.hit = None;
                 } else {
-                    self.notify("Ese espacio del inventario esta vacio");
-                    self.place_cooldown = 0.35;
+                    self.place_piece(&hit, inventory);
+                    self.hit = None;
                 }
             }
         }
@@ -1458,6 +1797,11 @@ impl Game {
             }
         }
 
+        // Player-built walls and floors share the terrain lighting.
+        if !self.structure_mesh.vertices.is_empty() {
+            draw_mesh(&self.structure_mesh);
+        }
+
         // ---- Water ----------------------------------------------------
         if std::env::var("AETHERIA_NOWATER").is_err() {
             gl_use_material(&materials.water);
@@ -1475,7 +1819,9 @@ impl Game {
                 .set_uniform("u_underwater", if sky.underwater { 1.0f32 } else { 0.0f32 });
             materials.water.set_uniform("u_exposure", settings.exposure);
             materials.water.set_uniform("u_time", self.elapsed);
-            draw_mesh(&self.water_mesh);
+            if !self.water_mesh.vertices.is_empty() {
+                draw_mesh(&self.water_mesh);
+            }
         }
 
         // ---- Splashes / falling water --------------------------------
@@ -1484,6 +1830,7 @@ impl Game {
         // ---- Selection ring ------------------------------------------
         gl_use_default_material();
         if let Some(hit) = self.hit {
+            if self.build_tool == BuildTool::Sphere {
             let n = hit.normal;
             let tangent = if n.y.abs() < 0.92 {
                 n.cross(vec3(0.0, 1.0, 0.0)).normalize_or_zero()
@@ -1504,7 +1851,9 @@ impl Game {
                     prev = p;
                 }
             }
+            }
         }
+        self.draw_build_preview();
 
         set_default_camera();
 
@@ -1706,6 +2055,28 @@ impl Game {
         }
 
         let selected = inventory.selected_stack();
+        let mode = if self.build_tool == BuildTool::Sphere {
+            "Modo Esfera   |   G cambiar a pared/piso".to_owned()
+        } else {
+            format!(
+                "Modo {}  {} grados   |   G cambiar   |   R rotar",
+                self.build_tool.label(),
+                self.piece_rotation * 90
+            )
+        };
+        let mdims = measure_text(&mode, None, 14, 1.0);
+        draw_text(
+            &mode,
+            (sw - mdims.width) * 0.5,
+            y0 - 42.0,
+            14.0,
+            if self.build_tool == BuildTool::Sphere {
+                Color::new(0.66, 0.73, 0.72, 0.92)
+            } else {
+                Color::new(0.98, 0.82, 0.44, 0.98)
+            },
+        );
+
         let name = format!(
             "{}   -   pincel {:.1} m   -   {}",
             selected.substance.name(),
@@ -1726,7 +2097,7 @@ impl Game {
             let alpha = (self.toast_timer * 2.0).min(1.0);
             let dims = measure_text(&self.toast, None, 16, 1.0);
             let tx = (sw - dims.width) * 0.5;
-            let ty = y0 - 46.0;
+            let ty = y0 - 76.0;
             draw_rectangle(
                 tx - 12.0,
                 ty - 19.0,
@@ -1745,7 +2116,7 @@ impl Game {
 
         // Controls hint (bottom-left).
         ui::shadow_text(
-            "WASD mover  |  ESPACIO saltar  |  1-9 y 0 inventario",
+            "WASD mover  |  ESPACIO saltar  |  1-9 y 0 inventario  |  G construir  |  R rotar",
             20.0,
             sh - 20.0,
             13.0,
@@ -1947,6 +2318,15 @@ impl Game {
             15.0,
             ui::TEXT_DIM,
         );
+        if FLAT_WORLD {
+            ui::text_at(
+                "MODO PLANO TEMPORAL: la generacion natural y el agua estan desactivados.",
+                px + 41.0,
+                py + 94.0,
+                13.0,
+                Color::new(0.98, 0.78, 0.38, 0.95),
+            );
+        }
         ui::right_text(
             &format!("Semilla actual del mundo: {}", self.world.params.seed),
             px + panel_w - 40.0,
@@ -2141,8 +2521,8 @@ impl Game {
             col_w,
             "SENSIBILIDAD DEL RATON",
             &mut settings.sensitivity,
-            0.0020,
-            0.0220,
+            0.0100,
+            0.3000,
             4,
         );
 

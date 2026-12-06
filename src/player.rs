@@ -254,6 +254,47 @@ impl Player {
             self.pos += push;
         }
 
+        // Player-built walls and floors (axis-aligned after 90° rotations).
+        let feet = self.pos.y;
+        let head = self.pos.y + 1.78;
+        for b in &world.build_boxes {
+            let dx = self.pos.x - b.center.x;
+            let dz = self.pos.z - b.center.z;
+            let ex = b.half.x + RADIUS;
+            let ez = b.half.z + RADIUS;
+            if dx.abs() >= ex || dz.abs() >= ez {
+                continue;
+            }
+            let top = b.center.y + b.half.y;
+            let bottom = b.center.y - b.half.y;
+            // Stand on top of floors and walls.
+            if self.vel.y <= 0.5 && feet <= top + 0.30 && feet >= top - 0.55 {
+                self.pos.y = top + 0.002;
+                self.vel.y = self.vel.y.max(0.0);
+                self.on_ground = true;
+                continue;
+            }
+            if head <= bottom || feet >= top {
+                continue;
+            }
+            // Push out through the nearest vertical face.
+            let px = ex - dx.abs();
+            let pz = ez - dz.abs();
+            if px < pz {
+                let side = if dx >= 0.0 { 1.0 } else { -1.0 };
+                self.pos.x = b.center.x + side * ex;
+                if self.vel.x * side < 0.0 {
+                    self.vel.x = 0.0;
+                }
+            } else {
+                let side = if dz >= 0.0 { 1.0 } else { -1.0 };
+                self.pos.z = b.center.z + side * ez;
+                if self.vel.z * side < 0.0 {
+                    self.vel.z = 0.0;
+                }
+            }
+        }
+
         // A horizontal velocity check above the feet helps when we stand on a
         // very sharp ridge where only the outer ring samples touch.
         let down = self.pos + vec3(0.0, -0.08, 0.0);
@@ -261,5 +302,78 @@ impl Player {
             self.on_ground = true;
             self.vel.y = self.vel.y.max(0.0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::{BuildBox, World, WorldParams};
+
+    fn flat_world() -> World {
+        World::new(WorldParams {
+            flat: true,
+            ..WorldParams::default()
+        })
+    }
+
+    #[test]
+    fn wall_blocks_the_player() {
+        let mut world = flat_world();
+        let ground = world.heights[WORLD_Z * (WORLD_X / 2) + WORLD_Z / 2];
+        let wall_z = 131.5;
+        world.build_boxes.push(BuildBox {
+            center: vec3(128.5, ground + 1.5, wall_z),
+            half: vec3(2.0, 1.5, 0.075),
+        });
+        let mut player = Player::new(vec3(128.5, ground + 0.3, 128.5));
+        for _ in 0..240 {
+            player.update(
+                &world,
+                1.0 / 60.0,
+                vec3(0.0, 0.0, 1.0),
+                false,
+                false,
+                false,
+                21.0,
+                world.params.sea_level,
+            );
+        }
+        assert!(
+            player.pos.z < wall_z - 0.2,
+            "player crossed the wall: z={}",
+            player.pos.z
+        );
+    }
+
+    #[test]
+    fn floor_supports_the_player() {
+        let mut world = flat_world();
+        let ground = world.heights[WORLD_Z * (WORLD_X / 2) + WORLD_Z / 2];
+        let top = ground + 0.13;
+        world.build_boxes.push(BuildBox {
+            center: vec3(128.5, ground + 0.07, 128.5),
+            half: vec3(2.0, 0.06, 1.5),
+        });
+        let mut player = Player::new(vec3(128.5, ground + 1.2, 128.5));
+        for _ in 0..120 {
+            player.update(
+                &world,
+                1.0 / 60.0,
+                Vec3::ZERO,
+                false,
+                false,
+                false,
+                21.0,
+                world.params.sea_level,
+            );
+        }
+        assert!(
+            player.pos.y >= top - 0.02,
+            "player fell through the floor: y={} top={}",
+            player.pos.y,
+            top
+        );
+        assert!(player.on_ground);
     }
 }

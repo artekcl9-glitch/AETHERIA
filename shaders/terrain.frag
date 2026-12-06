@@ -76,7 +76,8 @@ void main() {
     float wrap = clamp(dot(N, L) * 0.5 + 0.5, 0.0, 1.0);
     vec3 hemi = mix(u_ground_color, u_sky_color, N.y * 0.5 + 0.5);
     float ao = mix(0.42, 1.0, v_color.a);
-    vec3 ambient = hemi * (0.30 + 0.14 * max(N.y, 0.0)) * ao;
+    vec3 ambient = hemi * (0.42 + 0.20 * max(N.y, 0.0)) * ao;
+    ambient += vec3(0.075, 0.082, 0.095) * ao;
     vec3 direct = u_sun_color * ndl * (0.85 + 0.15 * wrap) * mix(0.62, 1.0, ao);
 
     float spec_power = 38.0;
@@ -103,7 +104,7 @@ void main() {
         emission = vec3(0.06, 0.35, 0.44) * (0.45 + 0.75 * pulse);
     }
 
-    vec3 color = albedo * (ambient + direct) + specular + emission;
+    vec3 color = albedo * (ambient + direct + vec3(0.045)) + specular + emission;
 
     // Height fog / aerial perspective.
     float fog = 1.0 - exp(-pow(v_dist * u_fog_density, 2.0));

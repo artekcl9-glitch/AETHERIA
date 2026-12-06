@@ -4,13 +4,19 @@ Un videojuego de exploración, excavación y construcción en **Rust**, inspirad
 
 Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio binario** (no hace falta descargar texturas ni assets): cielo procedural con nubes, sol, luna y estrellas; terreno con iluminación, niebla atmosférica y grano procedural; agua animada con reflexión y espuma.
 
-![Vista del mundo](docs/mundo-dia.png)
+![Vista del mundo plano](docs/mundo-dia.png)
+
+> **Modo plano temporal:** el mundo se genera ahora como una llanura de hierba,
+> sin colinas, cuevas, árboles ni agua, para probar la construcción. Se controla
+> con `const FLAT_WORLD: bool = true;` al principio de `src/main.rs`; ponlo en
+> `false` para recuperar la generación natural.
 
 ## Características
 
 - Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
+- **Piezas rectas**: paredes y pisos finos, no voxélicos, colocados con el material elegido. Se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
 - **Pantalla de inventario** (`E` o `I`): los 10 espacios en grande, con nombre, cantidad y selección con un clic. También admite `1`…`9` y `0`.
 - **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
@@ -18,6 +24,8 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - **Agua con volumen real**: el agua solo se dibuja donde existe. Un agujero seco ya no muestra agua aunque baje por debajo del nivel del mar; si el hueco conecta de verdad con el mar, el agua se drena hacia él, lo rellena y salpica.
 - **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y cortinas de gotas mientras un hueco se está inundando.
 - Interfaz en español, con hotbar, brújula de estado, mensajes y modo depuración (`F3`).
+
+![Piezas rectas: paredes y pisos](docs/piezas.png)
 
 ![Menú de control del mundo](docs/menu-mundo.png)
 
@@ -76,7 +84,9 @@ cargo build --release
 | Correr | `Shift` |
 | Activar/desactivar vuelo | `F` |
 | Excavar | Clic izquierdo |
-| Colocar materia | Clic derecho |
+| Colocar materia / pieza | Clic derecho |
+| Cambiar herramienta (esfera / pared / piso) | `G` |
+| Rotar la pieza 90° | `R` |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
 | Abrir/cerrar inventario | `E` o `I` |
 | Cambiar de espacio | Rueda del ratón |
@@ -94,6 +104,7 @@ voxel-realms/
 ├── shaders/
 │   ├── terrain.vert/.frag # terreno, iluminación, niebla y detalle procedural
 │   ├── water.vert/.frag   # agua animada con Fresnel y espuma
+│   ├── splash.vert/.frag  # partículas de salpicaduras
 │   └── sky.vert/.frag     # cielo, sol, luna, estrellas y nubes
 ├── src/
 │   ├── main.rs            # bucle principal, carga, menú, HUD, uniformes
@@ -113,6 +124,8 @@ voxel-realms/
 - El agua es una malla de gran extensión desplazada en el vertex shader y coloreada en el fragment shader. Las olas, la espuma y el brillo del sol también se calculan ahí.
 - Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar se hace una búsqueda local en 3D: si el hueco nuevo conecta por aire con una columna inundada, esa columna pasa a ser agua, se reconstruye la malla de agua y cae una cortina de gotas hasta el fondo. Si no hay conexión real, no aparece nada.
 - La malla de agua solo cubre columnas con agua (más una falda de 4 m bajo las playas, oculta por el terreno y recortada en las columnas editadas). Así la orilla se ve suave y los agujeros secos quedan completamente secos.
+- El **modo plano** rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y los árboles se desactivan.
+- Las **piezas rectas** son cajas finas con giro de 90°. Se mallan con 6 caras y su collider se mantiene alineado a los ejes (AABB), por eso las paredes bloquean y los pisos sostienen al jugador sin simulación extra.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
 
@@ -120,7 +133,7 @@ voxel-realms/
 
 - Compilación en modo `release` sin warnings.
 - Shaders validados con `glslangValidator`.
-- Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo día, atardecer, noche, menú, inventario y efectos de agua.
+- Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo mundo plano, piezas rectas, menú, inventario y efectos de agua.
 - Inventario comprobado: 10 espacios, con `0` mapeado al décimo.
-- Sensibilidad por defecto subida a `0.0100` rad/píxel (4,2× la original) y deslizador ampliado hasta `0.0220` para touchpads.
-- `cargo test --release`: 3 pruebas de agua (agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).
+- Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
+- `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).

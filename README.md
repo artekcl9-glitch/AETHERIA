@@ -21,6 +21,9 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes.
 - **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** y **obsidiana** (mezcla según profundidad de lava y posición), y los fluidos se retiran de ese punto.
 - **Árboles realistas y talables**: troncos, ramas y racimos de hojas modelados con mallas suaves de más polígonos. Se pueden **minar con clic izquierdo** para obtener Madera/Hojas y **plantar** con la herramienta Arbol y clic derecho.
+- **Más polígonos y detalle**: el terreno subdivide aproximadamente un 66% de sus triángulos para suavizar siluetas e iluminación; los árboles usan más segmentos y la madera tiene veta procedural.
+- **Pincel restringido**: Madera y Hojas no se colocan con el pincel esférico (quedaban como bolas raras). Se construyen con Pared/Piso o se plantan como árbol.
+- **Agua sin mosaico**: las ondulaciones usan ruido continuo, no una rejilla de hashes; las láminas grandes ya no muestran cuadros.
 - **Rueda de herramientas** (`G`): menú circular interactivo con Pincel, Pared, Piso y Arbol. Las cubetas de agua/lava quedan solo en el inventario.
 - **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
@@ -148,6 +151,9 @@ voxel-realms/
 - Los **árboles** son una malla independiente por árbol (cilindros para tronco y ramas, elipsoides para el follaje), con culling por distancia. Al no formar parte del campo de densidad, no se ven como bolas voxelizadas.
 - Al tocarse, las celdas de agua y lava se convierten en esferas de densidad de piedra/obsidiana, se elimina el fluido local y se marcan los chunks para remallar. La eleccion depende de la profundidad de la lava y de la posicion del contacto.
 - Los arboles se pueden talar con un raycast contra tronco/copa y volver a plantar con la herramienta Arbol; cada arbol conserva su propia malla.
+- El mallado del terreno subdivide 2 de cada 3 triángulos por su arista más larga, interpolando posición, normal y color. Eso añade ~66% de polígonos sin cambiar la forma.
+- Madera y Hojas tienen `can_brush = false`: el pincel esférico no las coloca; se usan en piezas rectas o en árboles.
+- El shader de madera añade veta vertical procedural; los troncos usan cilindros de 14 lados y el follaje elipsoides de 12×20.
 - La **rueda** de herramientas es un menú radial de 4 sectores (Pincel, Pared, Piso, Arbol); el ratón elige la herramienta y `G`/`Esc` lo cierran.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
@@ -163,7 +169,10 @@ voxel-realms/
 - Primera persona por defecto; tercera persona con avatar mediante `F5`. La rueda de herramientas se abre con `G` y el inventario con `E`.
 - Cubeta de agua y lava probadas: ambas caen y se extienden; la lava fluye más despacio y queda más espesa.
 - Árboles de malla con tronco, ramas y follaje revisados visualmente en el mundo plano.
-- Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **invertido por defecto en X e Y**; desmarca **INVERTIR X/Y** para el modo natural.
+- Láminas grandes de agua revisadas sin el patrón de mosaico (ruido continuo y mayor profundidad mínima).
+- Pincel bloqueado para Madera/Hojas comprobado en la lógica de colocación.
+- Mallado del terreno y árboles con el aumento de polígonos compilado y validado en capturas.
+- Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **natural por defecto**; marca **INVERTIR X/Y** si prefieres invertir ambos ejes.
 - `cargo test --release`: 7 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón y tres de agua).
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
 - Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.

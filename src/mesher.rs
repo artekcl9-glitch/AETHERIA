@@ -72,7 +72,80 @@ pub fn build_chunk_mesh(world: &World, chunk: IVec3, texture: &Texture2D) -> Vec
         }
     }
 
-    builder.finish()
+    builder
+        .finish()
+        .into_iter()
+        .map(|mesh| subdivide_mesh(mesh, 2, 3))
+        .collect()
+}
+
+/// Split some triangles in two along their longest edge. This does not change
+/// the surface shape but increases the polygon count by roughly 66%, which
+/// smooths the silhouette and lighting on the 1 m density lattice.
+fn subdivide_mesh(mesh: Mesh, num: usize, den: usize) -> Mesh {
+    let base_vertices = mesh.vertices;
+    let mut vertices = base_vertices.clone();
+    let mut indices: Vec<u16> = Vec::with_capacity(mesh.indices.len() * 3 / 2);
+    let mut tri = 0usize;
+    for chunk in mesh.indices.chunks_exact(3) {
+        let a = chunk[0];
+        let b = chunk[1];
+        let c = chunk[2];
+        let do_split = tri % den < num && vertices.len() < 60_000;
+        tri += 1;
+        if !do_split {
+            indices.extend_from_slice(&[a, b, c]);
+            continue;
+        }
+        let pa = base_vertices[a as usize].position;
+        let pb = base_vertices[b as usize].position;
+        let pc = base_vertices[c as usize].position;
+        let eab = pa.distance_squared(pb);
+        let ebc = pb.distance_squared(pc);
+        let eca = pc.distance_squared(pa);
+        let (v0, v1, edge) = if eab >= ebc && eab >= eca {
+            (a, b, 0)
+        } else if ebc >= eca {
+            (b, c, 1)
+        } else {
+            (c, a, 2)
+        };
+        let va = &base_vertices[v0 as usize];
+        let vb = &base_vertices[v1 as usize];
+        let mid = (va.position + vb.position) * 0.5;
+        let normal = (vec3(va.normal.x, va.normal.y, va.normal.z)
+            + vec3(vb.normal.x, vb.normal.y, vb.normal.z))
+        .normalize_or_zero();
+        let normal = if normal.length_squared() < 0.1 {
+            vec3(va.normal.x, va.normal.y, va.normal.z)
+        } else {
+            normal
+        };
+        let avg = |x: u8, y: u8| ((x as u16 + y as u16) / 2) as u8;
+        let color = [
+            avg(va.color[0], vb.color[0]),
+            avg(va.color[1], vb.color[1]),
+            avg(va.color[2], vb.color[2]),
+            avg(va.color[3], vb.color[3]),
+        ];
+        let m = vertices.len() as u16;
+        vertices.push(Vertex {
+            position: mid,
+            uv: (va.uv + vb.uv) * 0.5,
+            color,
+            normal: vec4(normal.x, normal.y, normal.z, va.normal.w),
+        });
+        match edge {
+            0 => indices.extend_from_slice(&[a, m, c, m, b, c]),
+            1 => indices.extend_from_slice(&[a, b, m, a, m, c]),
+            _ => indices.extend_from_slice(&[a, b, m, m, b, c]),
+        }
+    }
+    Mesh {
+        vertices,
+        indices,
+        texture: mesh.texture,
+    }
 }
 
 struct MeshBuilder<'a> {

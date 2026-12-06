@@ -83,7 +83,7 @@ impl Default for Settings {
             brush: 1.6,
             // Touchpads produce much smaller deltas than a gaming mouse.
             sensitivity: 0.1000,
-            invert_mouse: true,
+            invert_mouse: false,
             show_debug: false,
         }
     }
@@ -739,7 +739,7 @@ impl FluidSim {
 
     fn min_depth(&self) -> f32 {
         match self.kind {
-            FluidKind::Water => 0.060,
+            FluidKind::Water => 0.080,
             FluidKind::Lava => 0.160,
         }
     }
@@ -1251,8 +1251,8 @@ fn push_ellipsoid(
     swing: f32,
     color: [u8; 4],
 ) {
-    const STACKS: usize = 10;
-    const SLICES: usize = 16;
+    const STACKS: usize = 12;
+    const SLICES: usize = 20;
     if vertices.len() + (STACKS + 1) * (SLICES + 1) > 60_000 {
         return;
     }
@@ -1391,7 +1391,7 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
         tree.radius * 0.5,
         wood,
         7.0,
-        10,
+        14,
     );
 
     let mut tips = vec![top];
@@ -1413,7 +1413,7 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
             tree.radius * 0.14,
             wood,
             7.0,
-            8,
+            10,
         );
         tips.push(end);
     }
@@ -2712,6 +2712,30 @@ impl Game {
             self.piece_rotation = 0;
             self.notify("Piezas de prueba colocadas");
         }
+        // Validation helper: flood the ground with many water buckets.
+        if std::env::var("AETHERIA_FLOOD").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let base = p + f * 9.0;
+            let ground = self.world.surface_height(base.x, base.z);
+            for dz in -3i32..=3 {
+                for dx in -3i32..=3 {
+                    let hit = world::RayHit {
+                        point: vec3(
+                            base.x + dx as f32 * 2.0,
+                            ground,
+                            base.z + dz as f32 * 2.0,
+                        ),
+                        normal: vec3(0.0, 1.0, 0.0),
+                        substance: Substance::Grass,
+                        distance: 0.0,
+                    };
+                    self.place_fluid(&hit, FluidKind::Water);
+                }
+            }
+            self.notify("Inundacion de prueba");
+        }
         // Validation helper: plant a tree in front and check the pick ray.
         if std::env::var("AETHERIA_TREETEST").is_ok() && self.frame == 8 {
             let p = self.player.pos;
@@ -3066,7 +3090,12 @@ impl Game {
                 match self.build_tool {
                     BuildTool::Sphere => {
                         let stack = inventory.selected_stack();
-                        if stack.count > 0 {
+                        if !stack.substance.can_brush() {
+                            self.notify(
+                                "Madera/Hojas no se colocan con el pincel: usa Pared/Piso o planta un arbol",
+                            );
+                            self.place_cooldown = 0.40;
+                        } else if stack.count > 0 {
                             let radius = settings.brush;
                             let center =
                                 hit.point + hit.normal * (radius * 0.70 + 0.22);
@@ -3378,7 +3407,7 @@ impl Game {
             if !self.water_mesh.vertices.is_empty() {
                 draw_mesh(&self.water_mesh);
             }
-            materials.water.set_uniform("u_wave_scale", 0.08f32);
+            materials.water.set_uniform("u_wave_scale", 0.04f32);
             for sim in &self.fluid_sims {
                 if sim.kind == FluidKind::Water && !sim.mesh.vertices.is_empty() {
                     draw_mesh(&sim.mesh);
@@ -3617,7 +3646,13 @@ impl Game {
         }
 
         let selected = inventory.selected_stack();
+        let brush_blocked =
+            self.build_tool == BuildTool::Sphere && !selected.substance.can_brush();
         let mode = match self.build_tool {
+            BuildTool::Sphere if brush_blocked => format!(
+                "Modo Pincel   |   {} no se coloca con pincel: usa Pared/Piso o Arbol",
+                selected.substance.name()
+            ),
             BuildTool::Sphere => {
                 "Modo Pincel   |   G rueda de herramientas".to_owned()
             }
@@ -3641,7 +3676,7 @@ impl Game {
             (sw - mdims.width) * 0.5,
             y0 - 42.0,
             14.0,
-            if self.build_tool == BuildTool::Sphere {
+            if self.build_tool == BuildTool::Sphere && !brush_blocked {
                 Color::new(0.72, 0.79, 0.78, 0.95)
             } else {
                 Color::new(0.99, 0.84, 0.46, 1.0)

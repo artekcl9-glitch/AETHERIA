@@ -67,6 +67,11 @@ void main() {
         float strata = sin(v_world.y * 2.2 + vnoise(v_world * 0.35) * 5.0);
         albedo *= 1.0 + strata * 0.045;
     }
+    if (mat > 6.5 && mat < 7.5) {
+        // wood grain / bark
+        float grain = sin(v_world.y * 4.6 + vnoise(v_world * 0.8) * 5.0);
+        albedo *= 1.0 + grain * 0.07;
+    }
     if (mat > 7.5 && mat < 8.5) {
         // leaves: add a little transmitted green light
         albedo *= 0.9 + 0.18 * max(N.y, 0.0);

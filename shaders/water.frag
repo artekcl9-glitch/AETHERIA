@@ -28,6 +28,17 @@ float hash12(vec2 p) {
     return fract((p3.x + p3.y) * p3.z);
 }
 
+float vnoise2(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
 void main() {
     vec2 p = v_world.xz;
     float eps = 0.18;
@@ -35,8 +46,9 @@ void main() {
     float hx = wave(p + vec2(eps, 0.0), u_time);
     float hz = wave(p + vec2(0.0, eps), u_time);
 
-    // Two scales of ripples for a less geometric normal.
-    float rip = (hash12(floor(p * 2.0) + floor(u_time * 3.0)) - 0.5) * 0.035;
+    // Smooth ripples (the old quantized hash gave a square mosaic on wide
+    // water sheets).
+    float rip = (vnoise2(p * 2.4 + vec2(u_time * 0.28, -u_time * 0.22)) - 0.5) * 0.045;
     vec3 N = normalize(vec3(-(hx - h0) / eps + rip, 1.0, -(hz - h0) / eps - rip));
     if (u_underwater > 0.5) {
         N = -N;

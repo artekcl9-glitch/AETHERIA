@@ -94,6 +94,11 @@ impl Substance {
         }
     }
 
+    /// Natural materials that look wrong as a spherical density blob.
+    pub fn can_brush(self) -> bool {
+        !matches!(self, Substance::Wood | Substance::Leaves)
+    }
+
     /// Colour used by the immediate-mode UI (already roughly gamma-corrected).
     pub fn ui_color(self) -> Color {
         let c = self.base_color();

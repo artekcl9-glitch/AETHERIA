@@ -27,11 +27,13 @@ use world::{
 
 /// Temporary development switch: always generate a flat plain, which is handy
 /// for testing building pieces. Set to `false` to recover the natural world.
-const FLAT_WORLD: bool = true;
+/// Bump this whenever the visual build changes so it is obvious whether the
+/// running binary is the freshly built one.
+const GAME_BUILD: &str = "0.2.0-mesh";
 
 fn window_conf() -> Conf {
     Conf {
-        window_title: "AETHERIA - mundos libres".to_owned(),
+        window_title: format!("AETHERIA {} - mundos libres", GAME_BUILD),
         window_width: 1280,
         window_height: 720,
         window_resizable: true,
@@ -52,6 +54,7 @@ struct Settings {
     amplitude: f32,
     caves: f32,
     overhang: f32,
+    flat_world: bool,
 
     time_hours: f32,
     time_speed: f32,
@@ -74,6 +77,9 @@ impl Default for Settings {
             amplitude: 1.0,
             caves: 1.0,
             overhang: 3.6,
+            // The natural terrain is the main experience; flat is a testing
+            // toggle in the world settings.
+            flat_world: false,
             time_hours: 10.4,
             time_speed: 0.035,
             render_distance: 5,
@@ -97,7 +103,7 @@ impl Settings {
             amplitude: self.amplitude,
             caves: self.caves,
             overhang: self.overhang,
-            flat: FLAT_WORLD,
+            flat: self.flat_world,
         }
     }
 
@@ -108,6 +114,7 @@ impl Settings {
             || (self.amplitude - p.amplitude).abs() > 1e-4
             || (self.caves - p.caves).abs() > 1e-4
             || (self.overhang - p.overhang).abs() > 1e-4
+            || self.flat_world != p.flat
     }
 }
 
@@ -118,6 +125,7 @@ impl Settings {
 struct Materials {
     terrain: Material,
     water: Material,
+    water_sim: Material,
     sky: Material,
     splash: Material,
     lava: Material,
@@ -194,6 +202,48 @@ fn load_materials() -> Materials {
         },
     )
     .expect("water shader failed to compile");
+
+    // Same shader, but back-face culling. Used for the local water sheets so
+    // the player does not see the underside of the 25 cm simulation tiles
+    // when standing inside deep water.
+    let water_sim = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/water.vert"),
+            fragment: include_str!("../shaders/water.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Back,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                alpha_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Zero,
+                    BlendFactor::One,
+                )),
+                ..Default::default()
+            },
+            uniforms: vec![
+                UniformDesc::new("u_camera_pos", UniformType::Float3),
+                UniformDesc::new("u_sun_dir", UniformType::Float3),
+                UniformDesc::new("u_sun_color", UniformType::Float3),
+                UniformDesc::new("u_sky_color", UniformType::Float3),
+                UniformDesc::new("u_fog_color", UniformType::Float3),
+                UniformDesc::new("u_fog_density", UniformType::Float1),
+                UniformDesc::new("u_underwater", UniformType::Float1),
+                UniformDesc::new("u_exposure", UniformType::Float1),
+                UniformDesc::new("u_time", UniformType::Float1),
+                UniformDesc::new("u_wave_scale", UniformType::Float1),
+            ],
+            textures: vec![],
+        },
+    )
+    .expect("water sim shader failed to compile");
 
     let sky = load_material(
         ShaderSource::Glsl {
@@ -281,6 +331,7 @@ fn load_materials() -> Materials {
     Materials {
         terrain,
         water,
+        water_sim,
         sky,
         splash,
         lava,
@@ -546,6 +597,12 @@ impl Loading {
             13.0,
             Color::new(0.46, 0.52, 0.52, 1.0),
         );
+        ui::centered_text(
+            &format!("BUILD {}", GAME_BUILD),
+            bar_y + 88.0,
+            12.0,
+            Color::new(0.40, 0.47, 0.47, 1.0),
+        );
 
         ui::centered_text(
             "Todo esta hecho de densidad y luz: excava, esculpe y construye.",
@@ -766,6 +823,20 @@ impl FluidSim {
         self.depth[fz as usize * SIM_N + fx as usize]
     }
 
+    fn surface_at_world(&self, x: f32, z: f32) -> Option<f32> {
+        let fx = (x - self.ox) / SIM_CELL;
+        let fz = (z - self.oz) / SIM_CELL;
+        if fx < 0.0 || fz < 0.0 || fx >= SIM_N as f32 || fz >= SIM_N as f32 {
+            return None;
+        }
+        let i = fz as usize * SIM_N + fx as usize;
+        if self.depth[i] > 0.004 && !self.floor[i].is_nan() {
+            Some(self.floor[i] + self.depth[i])
+        } else {
+            None
+        }
+    }
+
     fn remove_at(&mut self, pos: Vec3, radius: f32) {
         let r2 = radius * radius;
         let x0 = (((pos.x - radius - self.ox) / SIM_CELL).floor() as i32).max(0);
@@ -952,6 +1023,10 @@ impl FluidSim {
         let stride = n + 1;
         let mut sum = vec![0.0f32; stride * stride];
         let mut count = vec![0u32; stride * stride];
+        let mut wet_cells = 0usize;
+        let mut surface_sum = 0.0f32;
+        let mut surface_min = f32::MAX;
+        let mut surface_max = f32::MIN;
         for z in 0..n {
             for x in 0..n {
                 let i = z * n + x;
@@ -959,6 +1034,10 @@ impl FluidSim {
                     continue;
                 }
                 let s = self.floor[i] + self.depth[i];
+                wet_cells += 1;
+                surface_sum += s;
+                surface_min = surface_min.min(s);
+                surface_max = surface_max.max(s);
                 for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     let ci = (z + dz) * stride + (x + dx);
                     sum[ci] += s;
@@ -966,7 +1045,19 @@ impl FluidSim {
                 }
             }
         }
+        // A settled pool is level. Using its average height removes the tiny
+        // 25 cm tile steps that made big water sheets look segmented. Only do
+        // it when the surface is nearly level so waterfalls/terraces keep their
+        // shape.
+        let flat_level = if wet_cells > 0 && surface_max - surface_min < 1.2 {
+            Some(surface_sum / wet_cells as f32)
+        } else {
+            None
+        };
         let corner = |x: usize, z: usize| -> f32 {
+            if let Some(level) = flat_level {
+                return level;
+            }
             let ci = z * stride + x;
             if count[ci] == 0 {
                 0.0
@@ -3247,7 +3338,15 @@ impl Game {
 
     fn draw_scene(&self, settings: &Settings, materials: &Materials) {
         let (eye, forward) = self.camera_pose();
-        let sky = sky_info(settings, &self.world, eye);
+        let mut sky = sky_info(settings, &self.world, eye);
+        if self.fluid_sims.iter().any(|sim| {
+            sim.kind == FluidKind::Water
+                && sim
+                    .surface_at_world(eye.x, eye.z)
+                    .map_or(false, |level| eye.y < level)
+        }) {
+            sky.underwater = true;
+        }
         let sw = screen_width();
         let sh = screen_height();
 
@@ -3407,7 +3506,23 @@ impl Game {
             if !self.water_mesh.vertices.is_empty() {
                 draw_mesh(&self.water_mesh);
             }
-            materials.water.set_uniform("u_wave_scale", 0.04f32);
+            gl_use_material(&materials.water_sim);
+            materials.water_sim.set_uniform("u_camera_pos", eye);
+            materials.water_sim.set_uniform("u_sun_dir", sky.light_dir);
+            materials.water_sim.set_uniform("u_sun_color", sky.sun_color);
+            materials.water_sim.set_uniform("u_sky_color", sky.sky_color);
+            materials.water_sim.set_uniform("u_fog_color", sky.fog_color);
+            materials.water_sim.set_uniform(
+                "u_fog_density",
+                settings.fog * if sky.underwater { 2.4 } else { 1.0 },
+            );
+            materials.water_sim.set_uniform(
+                "u_underwater",
+                if sky.underwater { 1.0f32 } else { 0.0f32 },
+            );
+            materials.water_sim.set_uniform("u_exposure", settings.exposure);
+            materials.water_sim.set_uniform("u_time", self.elapsed);
+            materials.water_sim.set_uniform("u_wave_scale", 0.04f32);
             for sim in &self.fluid_sims {
                 if sim.kind == FluidKind::Water && !sim.mesh.vertices.is_empty() {
                     draw_mesh(&sim.mesh);
@@ -3482,10 +3597,11 @@ impl Game {
         // Top-left title / status.
         ui::shadow_text("AETHERIA", 22.0, 40.0, 28.0, Color::new(0.95, 0.90, 0.76, 0.95));
         let status = format!(
-            "Semilla {}   |   {}   |   {} FPS",
+            "Semilla {}   |   {}   |   {} FPS   |   BUILD {}",
             settings.seed,
             ui::time_string(settings.time_hours),
-            get_fps()
+            get_fps(),
+            GAME_BUILD
         );
         ui::shadow_text(&status, 22.0, 62.0, 15.0, Color::new(0.70, 0.77, 0.76, 0.95));
 
@@ -4100,6 +4216,13 @@ impl Game {
             14.0,
             Color::new(0.55, 0.62, 0.60, 0.92),
         );
+        ui::right_text(
+            &format!("BUILD {}", GAME_BUILD),
+            px + panel_w - 20.0,
+            py + panel_h - 16.0,
+            11.0,
+            Color::new(0.50, 0.57, 0.55, 0.95),
+        );
     }
 
     fn draw_menu(&mut self, settings: &mut Settings) -> bool {
@@ -4121,7 +4244,7 @@ impl Game {
             Color::new(0.96, 0.90, 0.76, 1.0),
         );
         ui::text_at(
-            "AETHERIA - configuracion general",
+            &format!("AETHERIA - configuracion general  -  BUILD {}", GAME_BUILD),
             px + 41.0,
             py + 76.0,
             14.0,
@@ -4135,7 +4258,7 @@ impl Game {
             Color::new(0.58, 0.64, 0.62, 0.95),
         );
         ui::right_text(
-            if FLAT_WORLD {
+            if settings.flat_world {
                 "MUNDO PLANO TEMPORAL"
             } else {
                 "MUNDO NATURAL"
@@ -4344,7 +4467,7 @@ impl Game {
         );
         ty += 28.0;
         ui::text_at(
-            if FLAT_WORLD {
+            if settings.flat_world {
                 "Modo: plano temporal (hierba, arboles de malla)."
             } else {
                 "Modo: mundo natural (colinas, costas y arboles)."
@@ -4399,15 +4522,21 @@ impl Game {
                 Color::new(0.98, 0.72, 0.34, 1.0),
             );
         }
-        if FLAT_WORLD {
-            ui::text_at(
-                "MODO PLANO TEMPORAL ACTIVO",
-                right.x + 18.0,
-                right.y + right.h - 20.0,
-                12.0,
-                Color::new(0.98, 0.78, 0.38, 0.95),
-            );
+        let mut flat = settings.flat_world;
+        if self.ui.toggle(
+            Rect::new(right.x + 18.0, right.y + right.h - 56.0, right.w - 36.0, 32.0),
+            "MUNDO PLANO (PRUEBAS)",
+            &mut flat,
+        ) {
+            settings.flat_world = flat;
         }
+        ui::text_at(
+            "El cambio de mundo se aplica al regenerar.",
+            right.x + 18.0,
+            right.y + right.h - 16.0,
+            11.0,
+            Color::new(0.58, 0.64, 0.62, 0.95),
+        );
     }
 
     fn draw_menu_graphics(&mut self, settings: &mut Settings, left: Rect, right: Rect) {
@@ -4651,6 +4780,7 @@ async fn main() {
     // well past macroquad's default 10k/5k draw-call budget. Raise it once so
     // nothing gets silently clamped (which used to tear holes in the terrain).
     macroquad::window::gl_set_drawcall_buffer_capacity(65_000, 700_000);
+    println!("AETHERIA build {} starting", GAME_BUILD);
 
     let texture = Texture2D::from_image(&Image::gen_image_color(1, 1, WHITE));
     let materials = load_materials();

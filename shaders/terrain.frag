@@ -56,7 +56,15 @@ void main() {
     float grain = vnoise(v_world * 0.9) - 0.5;
     float fine = vnoise(v_world * 4.7 + 17.0) - 0.5;
     float micro = vnoise(v_world * 14.0 + 3.0) - 0.5;
-    albedo *= 1.0 + grain * 0.28 + fine * 0.12 + micro * 0.05;
+    albedo *= 1.0 + grain * 0.36 + fine * 0.18 + micro * 0.08;
+
+    // Broad grass patches plus a cheap procedural normal so even the flat
+    // plain reads as a rough, uneven surface instead of a plastic plane.
+    float patch = vnoise(v_world * 0.12 + vec3(3.1, 1.7, 5.3)) - 0.5;
+    albedo *= 1.0 + patch * (mat > 1.5 && mat < 2.5 ? 0.24 : 0.07);
+    float dn1 = vnoise(v_world * 1.7 + vec3(9.0, 2.0, 4.0)) - 0.5;
+    float dn2 = vnoise(v_world * 7.0 - vec3(4.0, 6.0, 1.0)) - 0.5;
+    N = normalize(N + vec3(dn1 * 0.38 + dn2 * 0.14, 0.0, dn2 * 0.38 - dn1 * 0.14));
 
     if (mat > 5.5 && mat < 6.5) {
         // clay: subtle horizontal bands

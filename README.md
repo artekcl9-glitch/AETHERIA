@@ -4,12 +4,11 @@ Un videojuego de exploración, excavación y construcción en **Rust**, inspirad
 
 Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio binario** (no hace falta descargar texturas ni assets): cielo procedural con nubes, sol, luna y estrellas; terreno con iluminación, niebla atmosférica y grano procedural; agua animada con reflexión y espuma.
 
-![Vista del mundo plano](docs/mundo-dia.png)
+![Vista del mundo natural](docs/mundo-dia.png)
 
-> **Modo plano temporal:** el mundo se genera ahora como una llanura de hierba,
-> sin colinas, cuevas ni agua, pero con un bosque de árboles de malla. Se controla
-> con `const FLAT_WORLD: bool = true;` al principio de `src/main.rs`; ponlo en
-> `false` para recuperar la generación natural.
+> **Mundo natural por defecto.** El modo plano sigue disponible como opción de
+> pruebas en **Ajustes → Mundo → MUNDO PLANO**; al activarlo y aplicar se genera
+> una llanura sin colinas ni agua, con árboles de malla.
 
 ## Características
 
@@ -143,7 +142,7 @@ voxel-realms/
 - El agua es una malla de gran extensión desplazada en el vertex shader y coloreada en el fragment shader. Las olas, la espuma y el brillo del sol también se calculan ahí.
 - Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar se hace una búsqueda local en 3D: si el hueco nuevo conecta por aire con una columna inundada, esa columna pasa a ser agua, se reconstruye la malla de agua y cae una cortina de gotas hasta el fondo. Si no hay conexión real, no aparece nada.
 - La malla de agua solo cubre columnas con agua (más una falda de 4 m bajo las playas, oculta por el terreno y recortada en las columnas editadas). Así la orilla se ve suave y los agujeros secos quedan completamente secos.
-- El **modo plano** rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y el relieve natural se desactivan; los árboles se colocan como mallas sobre la llanura.
+- El **modo plano** (opcional en Ajustes → Mundo) rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y el relieve natural se desactivan; los árboles se colocan como mallas sobre la llanura.
 - Las **piezas rectas** son cajas finas con giro de 90°. Se mallan con 6 caras y su collider se mantiene alineado a los ejes (AABB), por eso las paredes bloquean y los pisos sostienen al jugador sin simulación extra.
 - El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
 - El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
@@ -158,6 +157,20 @@ voxel-realms/
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
+
+## Verificar la build
+
+El HUD, el menú y el inventario muestran **`BUILD 0.2.0-mesh`**. Si no aparece,
+estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
+
+```bash
+cd voxel-realms
+git pull
+./run.sh
+```
+
+No uses un acceso directo a un ejecutable copiado: `run.sh` compila el código
+actual antes de abrirlo.
 
 ## Validación realizada
 

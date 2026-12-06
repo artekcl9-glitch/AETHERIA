@@ -15,7 +15,8 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - **Pantalla de inventario** (`E` o `I`): los 10 espacios en grande, con nombre, cantidad y selección con un clic. También admite `1`…`9` y `0`.
 - **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
-- **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y filtraciones que caen cuando excavas un hueco junto al mar o bajo el agua.
+- **Agua con volumen real**: el agua solo se dibuja donde existe. Un agujero seco ya no muestra agua aunque baje por debajo del nivel del mar; si el hueco conecta de verdad con el mar, el agua se drena hacia él, lo rellena y salpica.
+- **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y cortinas de gotas mientras un hueco se está inundando.
 - Interfaz en español, con hotbar, brújula de estado, mensajes y modo depuración (`F3`).
 
 ![Menú de control del mundo](docs/menu-mundo.png)
@@ -110,7 +111,8 @@ voxel-realms/
 - Las **normales se calculan por gradiente** del campo y se interpolan, de modo que la iluminación es suave. También se estima oclusión ambiental por vértice.
 - El renderizado usa tres `Material` de macroquad con shaders propios; los uniformes de sol, cielo, niebla, agua y exposición se actualizan cada fotograma.
 - El agua es una malla de gran extensión desplazada en el vertex shader y coloreada en el fragment shader. Las olas, la espuma y el brillo del sol también se calculan ahí.
-- Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar un hueco junto al mar se busca la primera superficie sólida bajo el agua y se emite una cortina de gotas que cae hasta el fondo, con salpicaduras en el impacto.
+- Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar se hace una búsqueda local en 3D: si el hueco nuevo conecta por aire con una columna inundada, esa columna pasa a ser agua, se reconstruye la malla de agua y cae una cortina de gotas hasta el fondo. Si no hay conexión real, no aparece nada.
+- La malla de agua solo cubre columnas con agua (más una falda de 4 m bajo las playas, oculta por el terreno y recortada en las columnas editadas). Así la orilla se ve suave y los agujeros secos quedan completamente secos.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
 
@@ -120,4 +122,5 @@ voxel-realms/
 - Shaders validados con `glslangValidator`.
 - Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo día, atardecer, noche, menú, inventario y efectos de agua.
 - Inventario comprobado: 10 espacios, con `0` mapeado al décimo.
-- Sensibilidad por defecto subida a `0.0060` rad/píxel (2,5× la anterior) y límite del deslizador ampliado hasta `0.0140` para touchpads.
+- Sensibilidad por defecto subida a `0.0100` rad/píxel (4,2× la original) y deslizador ampliado hasta `0.0220` para touchpads.
+- `cargo test --release`: 3 pruebas de agua (agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).

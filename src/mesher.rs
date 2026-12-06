@@ -314,37 +314,59 @@ fn terrain_color(world: &World, substance: Substance, p: Vec3, normal: Vec3) -> 
 /// the displacement to look smooth.
 pub fn build_water_mesh(world: &World, texture: &Texture2D) -> Mesh {
     let sea = world.params.sea_level;
-    let segments = 72;
-    let margin = 24.0;
-    let x0 = -margin;
-    let z0 = -margin;
-    let span = crate::world::WORLD_X as f32 + margin * 2.0;
-    let step = span / segments as f32;
+    let wx = crate::world::WORLD_X;
+    let wz = crate::world::WORLD_Z;
 
-    let mut vertices = Vec::with_capacity((segments + 1) * (segments + 1));
-    let mut indices = Vec::with_capacity(segments * segments * 6);
-    for iz in 0..=segments {
-        for ix in 0..=segments {
-            let x = x0 + ix as f32 * step;
-            let z = z0 + iz as f32 * step;
+    let wet = |x: i32, z: i32| -> bool {
+        x >= 0
+            && z >= 0
+            && (x as usize) < wx
+            && (z as usize) < wz
+            && world.water_render[x as usize * wz + z as usize]
+    };
+    // The render mask already contains a skirt under the beaches, so emitting
+    // whole cells (instead of any-corner cells) keeps water out of edited dry
+    // holes while the visible shoreline still follows the smooth terrain.
+    let emit = |x: i32, z: i32| -> bool { wet(x, z) };
+    let needed = |x: i32, z: i32| -> bool {
+        emit(x - 1, z - 1) || emit(x, z - 1) || emit(x - 1, z) || emit(x, z)
+    };
+
+    let stride = wx + 1;
+    let mut index = vec![u16::MAX; stride * (wz + 1)];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    for z in 0..=wz as i32 {
+        for x in 0..=wx as i32 {
+            if !needed(x, z) || vertices.len() >= 65_000 {
+                continue;
+            }
+            index[z as usize * stride + x as usize] = vertices.len() as u16;
             vertices.push(Vertex {
-                position: vec3(x, sea, z),
-                uv: vec2(ix as f32 / segments as f32, iz as f32 / segments as f32),
+                position: vec3(x as f32, sea, z as f32),
+                uv: vec2(x as f32 / wx as f32, z as f32 / wz as f32),
                 color: [150, 205, 215, 255],
                 normal: vec4(0.0, 1.0, 0.0, 0.0),
             });
         }
     }
-    let stride = (segments + 1) as u16;
-    for iz in 0..segments as u16 {
-        for ix in 0..segments as u16 {
-            let a = iz * stride + ix;
-            let b = a + 1;
-            let c = a + stride;
-            let d = c + 1;
+
+    let mut indices: Vec<u16> = Vec::new();
+    for z in 0..wz as i32 {
+        for x in 0..wx as i32 {
+            if !emit(x, z) {
+                continue;
+            }
+            let a = index[z as usize * stride + x as usize];
+            let b = index[z as usize * stride + (x + 1) as usize];
+            let c = index[(z + 1) as usize * stride + x as usize];
+            let d = index[(z + 1) as usize * stride + (x + 1) as usize];
+            if a == u16::MAX || b == u16::MAX || c == u16::MAX || d == u16::MAX {
+                continue;
+            }
             indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
+
     Mesh {
         vertices,
         indices,

@@ -80,7 +80,8 @@ impl Player {
         self.sprinting = sprint && !self.flying;
 
         let probe = self.pos + vec3(0.0, 0.9, 0.0);
-        self.in_water = probe.y < sea_level && world.density_at(probe) <= 0.0;
+        // Only actual water counts: a dry shaft below sea level is still air.
+        self.in_water = world.is_submerged(probe, sea_level);
 
         let speed = if self.flying {
             if self.sprinting {

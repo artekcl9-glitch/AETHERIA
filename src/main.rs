@@ -77,7 +77,7 @@ impl Default for Settings {
             gravity: 21.0,
             brush: 1.6,
             // Touchpads produce much smaller deltas than a gaming mouse.
-            sensitivity: 0.0060,
+            sensitivity: 0.0100,
             invert_mouse: false,
             show_debug: false,
         }
@@ -291,8 +291,58 @@ impl Loading {
         if self.world.is_none() {
             if let Some(rx) = &self.rx {
                 match rx.try_recv() {
-                    Ok(world) => {
+                    Ok(mut world) => {
                         self.spawn = world.find_spawn();
+                        // Validation helper: carve a deep dry shaft inland to
+                        // check that no phantom water appears below sea level.
+                        if std::env::var("AETHERIA_SHAFT").is_ok() {
+                            let sea = world.params.sea_level;
+                            let mut target = None;
+                            'find: for x in 24..WORLD_X - 24 {
+                                for z in 24..WORLD_Z - 24 {
+                                    let h = world.heights[x * WORLD_Z + z];
+                                    if h < sea + 7.0 {
+                                        continue;
+                                    }
+                                    let mut near_water = false;
+                                    for dz in -14i32..=14 {
+                                        for dx in -14i32..=14 {
+                                            let nx = (x as i32 + dx) as usize;
+                                            let nz = (z as i32 + dz) as usize;
+                                            if world.water_mask[nx * WORLD_Z + nz] {
+                                                near_water = true;
+                                            }
+                                        }
+                                    }
+                                    if !near_water {
+                                        target = Some((x, z, h));
+                                        break 'find;
+                                    }
+                                }
+                            }
+                            if let Some((x, z, h)) = target {
+                                let mut y = sea - 9.0;
+                                while y <= h + 0.5 {
+                                    let (min, max) = world.edit_sphere(
+                                        vec3(x as f32 + 0.5, y, z as f32 + 0.5),
+                                        2.3,
+                                        false,
+                                        Substance::Dirt,
+                                    );
+                                    world.mark_edited(min, max);
+                                    y += 0.9;
+                                }
+                                let center =
+                                    vec3(x as f32 + 0.5, (sea + h) * 0.5, z as f32 + 0.5);
+                                let flood = world.flood_after_edit(center, 3.0, sea);
+                                world.rebuild_water_render();
+                                self.spawn = vec3(x as f32 + 0.5, h + 2.5, z as f32 + 0.5);
+                                println!(
+                                    "shaft at {x},{z} h={h:.1} flood connected={} changed={}",
+                                    flood.connected, flood.changed
+                                );
+                            }
+                        }
                         if std::env::var("AETHERIA_STATS").is_ok() {
                             let sea = world.params.sea_level;
                             let mut land = 0usize;
@@ -731,19 +781,8 @@ impl Game {
     // Water effects
     // ---------------------------------------------------------------------
 
-    /// True when there is open water at sea level in a small neighbourhood.
-    fn column_has_water(&self, x: f32, z: f32, sea: f32) -> bool {
-        for dx in [-2.5f32, -1.25, 0.0, 1.25, 2.5] {
-            for dz in [-2.5f32, -1.25, 0.0, 1.25, 2.5] {
-                if self
-                    .world
-                    .is_submerged(vec3(x + dx, sea - 0.55, z + dz), sea)
-                {
-                    return true;
-                }
-            }
-        }
-        false
+    fn rebuild_water(&mut self) {
+        self.water_mesh = mesher::build_water_mesh(&self.world, &self.texture);
     }
 
     /// First solid height below the sea surface, used as the waterfall target.
@@ -1169,16 +1208,29 @@ impl Game {
             if let Some(hit) = self.hit {
                 let radius = settings.brush;
                 let center = hit.point + dir * (radius * 0.12);
-                let near_water = self.column_has_water(center.x, center.z, sea);
                 let mined = self
                     .world
                     .dominant_substance(center, radius.min(2.4));
                 let (min, max) = self.world.edit_sphere(center, radius, false, mined);
-                if near_water && min.y < sea - 0.35 {
-                    self.add_waterfall(center.x, center.z, sea);
+                let skirt_changed = self.world.mark_edited(min, max);
+                // Only flood when the new cavity really reaches existing
+                // water through air; a dry hole in the middle of the land
+                // stays completely dry.
+                let flood = self.world.flood_after_edit(center, radius, sea);
+                if flood.changed {
+                    self.world.rebuild_water_render();
                 }
-                if near_water && (center.y < sea + 1.5 || min.y < sea) {
-                    self.spawn_splash(hit.point + hit.normal * 0.12, 14, 2.6, false);
+                if skirt_changed || flood.changed {
+                    self.rebuild_water();
+                }
+                if flood.changed {
+                    self.notify("El agua se drena hacia el hueco");
+                }
+                if flood.connected {
+                    if center.y > sea - 0.8 {
+                        self.add_waterfall(center.x, center.z, sea);
+                    }
+                    self.spawn_splash(hit.point + hit.normal * 0.12, 16, 2.8, false);
                 }
                 self.mark_dirty(min, max);
                 if mined.is_solid() {
@@ -1198,11 +1250,15 @@ impl Game {
                     let radius = settings.brush;
                     let center =
                         hit.point + hit.normal * (radius * 0.70 + 0.22);
-                    let near_water = self.column_has_water(center.x, center.z, sea);
+                    let in_water = center.y < sea + 1.0
+                        && self.world.is_wet_column(center.x, center.z);
                     let (min, max) =
                         self.world.edit_sphere(center, radius, true, stack.substance);
-                    if near_water && (center.y < sea + 1.5 || min.y < sea) {
+                    if in_water {
                         self.spawn_splash(hit.point + hit.normal * 0.2, 8, 1.8, false);
+                    }
+                    if self.world.mark_edited(min, max) {
+                        self.rebuild_water();
                     }
                     self.mark_dirty(min, max);
                     inventory.consume_selected();
@@ -2085,8 +2141,8 @@ impl Game {
             col_w,
             "SENSIBILIDAD DEL RATON",
             &mut settings.sensitivity,
-            0.0015,
-            0.0140,
+            0.0020,
+            0.0220,
             4,
         );
 

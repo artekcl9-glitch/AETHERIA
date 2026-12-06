@@ -5,6 +5,8 @@
 //! Meshing runs marching tetrahedra over that field, which is what removes
 //! the "blocky" look while keeping the freedom to carve and build anywhere.
 
+use std::collections::VecDeque;
+
 use macroquad::prelude::*;
 
 use crate::inventory::Substance;
@@ -179,6 +181,17 @@ pub struct World {
     pub density: Vec<f32>,
     pub substances: Vec<u8>,
     pub heights: Vec<f32>,
+    /// Per-column flag: does this column hold open water at sea level?
+    /// Starts with the natural ocean/lakes and grows when a dig connects
+    /// a new cavity to the water. Dry holes therefore stay dry.
+    pub water_mask: Vec<bool>,
+    /// Water columns used by the renderer. It is `water_mask` plus a small
+    /// skirt under the beaches (except in edited columns) so the water edge is
+    /// hidden by the terrain instead of showing a jagged 1 m border.
+    pub water_render: Vec<bool>,
+    /// Columns touched by the brush. Their skirt is removed so a dry hole
+    /// near the coast never shows phantom water.
+    pub edited_mask: Vec<bool>,
 }
 
 impl World {
@@ -188,8 +201,12 @@ impl World {
             density: vec![0.0; DIM_X * DIM_Y * DIM_Z],
             substances: vec![Substance::Air.id(); WORLD_X * WORLD_Y * WORLD_Z],
             heights: vec![0.0; WORLD_X * WORLD_Z],
+            water_mask: vec![false; WORLD_X * WORLD_Z],
+            water_render: vec![false; WORLD_X * WORLD_Z],
+            edited_mask: vec![false; WORLD_X * WORLD_Z],
         };
         world.generate();
+        world.rebuild_water_render();
         world
     }
 
@@ -244,8 +261,9 @@ impl World {
 
         for x in 0..WORLD_X {
             for z in 0..WORLD_Z {
-                self.heights[x * WORLD_Z + z] =
-                    Self::terrain_height(seed, x as f32 + 0.5, z as f32 + 0.5, sea, amp);
+                let idx = x * WORLD_Z + z;
+                let h = Self::terrain_height(seed, x as f32 + 0.5, z as f32 + 0.5, sea, amp);
+                self.heights[idx] = h;
             }
         }
 
@@ -371,6 +389,19 @@ impl World {
                     };
                     self.substances[Self::cidx(x, y, z)] = substance.id();
                 }
+            }
+        }
+
+        // Natural water: a low column whose density is actually open at sea
+        // level. Using the density avoids sandbars that the heightmap alone
+        // would classify incorrectly.
+        for x in 0..WORLD_X {
+            for z in 0..WORLD_Z {
+                let idx = x * WORLD_Z + z;
+                let h = self.heights[idx];
+                let probe = vec3(x as f32 + 0.5, sea - 0.4, z as f32 + 0.5);
+                self.water_mask[idx] =
+                    h < sea + 0.8 && self.density_at(probe) <= 0.0;
             }
         }
 
@@ -731,16 +762,186 @@ impl World {
         self.density_at(p) > 0.0
     }
 
+    /// Recompute the water skirt used by the renderer: the real water plus a
+    /// few metres under untouched beaches (the terrain hides it), but never
+    /// under columns the player has edited.
+    pub fn rebuild_water_render(&mut self) {
+        self.water_render.copy_from_slice(&self.water_mask);
+        let mut wet: Vec<(i32, i32)> = Vec::new();
+        for x in 0..WORLD_X {
+            for z in 0..WORLD_Z {
+                if self.water_mask[x * WORLD_Z + z] {
+                    wet.push((x as i32, z as i32));
+                }
+            }
+        }
+        const R: i32 = 4;
+        for (x, z) in wet {
+            for dz in -R..=R {
+                for dx in -R..=R {
+                    if dx * dx + dz * dz > R * R {
+                        continue;
+                    }
+                    let nx = x + dx;
+                    let nz = z + dz;
+                    if nx < 0 || nz < 0 || nx >= WORLD_X as i32 || nz >= WORLD_Z as i32 {
+                        continue;
+                    }
+                    let idx = nx as usize * WORLD_Z + nz as usize;
+                    if !self.edited_mask[idx] {
+                        self.water_render[idx] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Flag the columns touched by an edit and refresh the water skirt.
+    /// Returns true when the rendered water shape changed.
+    pub fn mark_edited(&mut self, min: Vec3, max: Vec3) -> bool {
+        let x0 = (min.x.floor() as i32 - 1).max(0);
+        let x1 = (max.x.ceil() as i32 + 1).min(WORLD_X as i32 - 1);
+        let z0 = (min.z.floor() as i32 - 1).max(0);
+        let z1 = (max.z.ceil() as i32 + 1).min(WORLD_Z as i32 - 1);
+        let mut any = false;
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                let idx = x as usize * WORLD_Z + z as usize;
+                if !self.edited_mask[idx] {
+                    self.edited_mask[idx] = true;
+                    any = true;
+                }
+            }
+        }
+        if any {
+            let before = self.water_render.clone();
+            self.rebuild_water_render();
+            before != self.water_render
+        } else {
+            false
+        }
+    }
+
+    /// True when this map column is covered by open water at sea level.
+    #[inline]
+    pub fn is_wet_column(&self, x: f32, z: f32) -> bool {
+        let xi = x.floor() as i32;
+        let zi = z.floor() as i32;
+        if xi < 0 || zi < 0 || xi >= WORLD_X as i32 || zi >= WORLD_Z as i32 {
+            return false;
+        }
+        self.water_mask[xi as usize * WORLD_Z + zi as usize]
+    }
+
+    /// After a dig, look locally for a path through air that reaches an
+    /// already-flooded column. Only then is the new cavity filled, so dry
+    /// holes far from water never spawn phantom water.
+    pub fn flood_after_edit(&mut self, center: Vec3, radius: f32, sea: f32) -> FloodInfo {
+        let reach = radius + 7.0;
+        let x0 = (center.x - reach).floor().max(1.0) as i32;
+        let x1 = (center.x + reach).ceil().min((WORLD_X - 1) as f32) as i32;
+        let z0 = (center.z - reach).floor().max(1.0) as i32;
+        let z1 = (center.z + reach).ceil().min((WORLD_Z - 1) as f32) as i32;
+        let y1 = (sea.floor() as i32).min(WORLD_Y as i32 - 2);
+        let y0 = (center.y - radius - 2.0).floor().max(1.0) as i32;
+        if x1 < x0 || z1 < z0 || y1 < y0 {
+            return FloodInfo::default();
+        }
+
+        let w = (x1 - x0 + 1) as usize;
+        let h = (y1 - y0 + 1) as usize;
+        let d = (z1 - z0 + 1) as usize;
+        let mut visited = vec![false; w * h * d];
+        let mut queue: VecDeque<(i32, i32, i32)> = VecDeque::new();
+        let seed_r2 = (radius + 0.55) * (radius + 0.55);
+
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                for z in z0..=z1 {
+                    let p = vec3(x as f32, y as f32, z as f32);
+                    if (p - center).length_squared() > seed_r2 {
+                        continue;
+                    }
+                    if self.density_at(p) > 0.0 {
+                        continue;
+                    }
+                    let vi = ((y - y0) as usize * w + (x - x0) as usize) * d
+                        + (z - z0) as usize;
+                    if !visited[vi] {
+                        visited[vi] = true;
+                        queue.push_back((x, y, z));
+                    }
+                }
+            }
+        }
+        if queue.is_empty() {
+            return FloodInfo::default();
+        }
+
+        let mut visited_cols: Vec<(i32, i32)> = Vec::new();
+        let mut connected = false;
+        let mut budget = 15_000usize;
+        while let Some((x, y, z)) = queue.pop_front() {
+            budget = budget.saturating_sub(1);
+            if budget == 0 {
+                break;
+            }
+            visited_cols.push((x, z));
+            if self.water_mask[x as usize * WORLD_Z + z as usize] {
+                connected = true;
+                break;
+            }
+            for (nx, ny, nz) in [
+                (x + 1, y, z),
+                (x - 1, y, z),
+                (x, y + 1, z),
+                (x, y - 1, z),
+                (x, y, z + 1),
+                (x, y, z - 1),
+            ] {
+                if nx < x0 || nx > x1 || ny < y0 || ny > y1 || nz < z0 || nz > z1 {
+                    continue;
+                }
+                let vi = ((ny - y0) as usize * w + (nx - x0) as usize) * d
+                    + (nz - z0) as usize;
+                if visited[vi] {
+                    continue;
+                }
+                if self.density_at(vec3(nx as f32, ny as f32, nz as f32)) > 0.0 {
+                    continue;
+                }
+                visited[vi] = true;
+                queue.push_back((nx, ny, nz));
+            }
+        }
+
+        let mut changed = false;
+        if connected {
+            for (x, z) in visited_cols {
+                if x < 0 || z < 0 || x >= WORLD_X as i32 || z >= WORLD_Z as i32 {
+                    continue;
+                }
+                let idx = x as usize * WORLD_Z + z as usize;
+                if !self.water_mask[idx] {
+                    self.water_mask[idx] = true;
+                    changed = true;
+                }
+            }
+        }
+        FloodInfo { connected, changed }
+    }
+
     /// True when `p` is below sea level and has open air all the way up to
-    /// the water surface. Caves below sea level are therefore not "underwater".
+    /// the water surface in a column that actually holds water. Dry holes
+    /// and sealed caves are therefore not "underwater".
     pub fn is_submerged(&self, p: Vec3, sea_level: f32) -> bool {
         if p.y >= sea_level {
             return false;
         }
-        if p.x < 0.0 || p.z < 0.0 || p.x > WORLD_X as f32 || p.z > WORLD_Z as f32 {
-            return true;
+        if !self.is_wet_column(p.x, p.z) {
+            return false;
         }
-        let mut y = p.y;
+        let mut y = p.y.max(1.0);
         let step = 0.65;
         while y < sea_level {
             if self.density_at(vec3(p.x, y, p.z)) > 0.0 {
@@ -750,6 +951,12 @@ impl World {
         }
         true
     }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FloodInfo {
+    pub connected: bool,
+    pub changed: bool,
 }
 
 // -------------------------------------------------------------------------
@@ -787,4 +994,108 @@ fn seed_of(params: &WorldParams) -> u32 {
 
 fn rng_side(seed: u32, x: usize, z: usize) -> f32 {
     (value_noise2(seed ^ 0x51ab_33cd, x as f32 * 0.7, z as f32 * 0.7) - 0.5) * 2.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dry_hole_stays_dry() {
+        let mut world = World::new(WorldParams::default());
+        let sea = world.params.sea_level;
+        let mut dry = None;
+        'find: for x in 20..WORLD_X - 20 {
+            for z in 20..WORLD_Z - 20 {
+                if world.heights[x * WORLD_Z + z] < sea + 6.0 {
+                    continue;
+                }
+                let mut near_water = false;
+                for dz in -10i32..=10 {
+                    for dx in -10i32..=10 {
+                        let nx = (x as i32 + dx) as usize;
+                        let nz = (z as i32 + dz) as usize;
+                        if world.water_mask[nx * WORLD_Z + nz] {
+                            near_water = true;
+                        }
+                    }
+                }
+                if !near_water {
+                    dry = Some((x, z));
+                    break 'find;
+                }
+            }
+        }
+        let (x, z) = dry.expect("no dry spot found");
+        let h = world.heights[x * WORLD_Z + z];
+        let center = vec3(x as f32 + 0.5, h - 3.0, z as f32 + 0.5);
+        world.edit_sphere(center, 2.0, false, Substance::Dirt);
+        let flood = world.flood_after_edit(center, 2.0, sea);
+        assert!(!flood.connected, "a dry hole must not reach water");
+        assert!(!flood.changed, "a dry hole must not create water");
+
+        // A deep shaft that goes below sea level must also stay dry when it
+        // is not connected to the ocean.
+        let deep_center = vec3(x as f32 + 0.5, sea - 3.0, z as f32 + 0.5);
+        world.edit_sphere(deep_center, 2.5, false, Substance::Stone);
+        let deep = world.flood_after_edit(deep_center, 2.5, sea);
+        assert!(!deep.connected, "a dry shaft below sea must stay dry");
+        assert!(!deep.changed);
+    }
+
+    #[test]
+    fn coastal_breach_floods_the_hole() {
+        let mut world = World::new(WorldParams::default());
+        let sea = world.params.sea_level;
+        let mut spot = None;
+        'find: for x in 24..WORLD_X - 24 {
+            for z in 24..WORLD_Z - 24 {
+                if world.heights[x * WORLD_Z + z] < sea + 1.5 {
+                    continue;
+                }
+                let mut wet_neighbour = false;
+                for dz in -3i32..=3 {
+                    for dx in -3i32..=3 {
+                        let nx = (x as i32 + dx) as usize;
+                        let nz = (z as i32 + dz) as usize;
+                        if world.water_mask[nx * WORLD_Z + nz] {
+                            wet_neighbour = true;
+                        }
+                    }
+                }
+                if wet_neighbour {
+                    spot = Some((x, z));
+                    break 'find;
+                }
+            }
+        }
+        let (x, z) = spot.expect("no coastal dry column found");
+        let center = vec3(x as f32 + 0.5, sea - 1.0, z as f32 + 0.5);
+        world.edit_sphere(center, 2.6, false, Substance::Dirt);
+        let flood = world.flood_after_edit(center, 2.6, sea);
+        assert!(flood.connected, "a breach next to the sea must connect");
+        assert!(flood.changed, "the breached column must become wet");
+    }
+
+    #[test]
+    fn edit_inside_water_connects() {
+        let mut world = World::new(WorldParams::default());
+        let sea = world.params.sea_level;
+        let mut wet = None;
+        'find: for x in 20..WORLD_X - 20 {
+            for z in 20..WORLD_Z - 20 {
+                if world.water_mask[x * WORLD_Z + z]
+                    && world.heights[x * WORLD_Z + z] < sea - 5.0
+                {
+                    wet = Some((x, z));
+                    break 'find;
+                }
+            }
+        }
+        let (x, z) = wet.expect("no deep water found");
+        let center = vec3(x as f32 + 0.5, sea - 1.5, z as f32 + 0.5);
+        world.edit_sphere(center, 1.5, false, Substance::Sand);
+        let flood = world.flood_after_edit(center, 1.5, sea);
+        assert!(flood.connected, "digging inside water must connect");
+    }
 }

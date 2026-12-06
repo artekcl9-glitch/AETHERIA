@@ -29,7 +29,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.2.0-mesh";
+const GAME_BUILD: &str = "0.3.0-build";
 
 fn window_conf() -> Conf {
     Conf {
@@ -3168,14 +3168,29 @@ impl Game {
                     }
                 }
             }
-            // Stepped wooden roof, one block narrower per level.
-            for (level, inset) in [(4i32, 0i32), (5, 1), (6, 2)] {
-                for x in inset..(6 - inset) {
-                    for z in inset..(4 - inset) {
-                        put(self, inventory, 6, x, z, level, &mut blocks);
-                    }
+            // Wooden ceiling.
+            for x in 0..6 {
+                for z in 0..4 {
+                    put(self, inventory, 6, x, z, 4, &mut blocks);
                 }
             }
+            // Gable ends: fill the strip between ceiling and roof.
+            for z in 1..=2 {
+                put(self, inventory, 6, 0, z, 5, &mut blocks);
+                put(self, inventory, 6, 5, z, 5, &mut blocks);
+            }
+            // Two-slope gable roof out of wedges (R = 180 / 0 degrees).
+            self.build_tool = BuildTool::Roof;
+            for x in 0..6 {
+                self.piece_rotation = 2;
+                put(self, inventory, 6, x, 0, 5, &mut blocks);
+                put(self, inventory, 6, x, 1, 6, &mut blocks);
+                self.piece_rotation = 0;
+                put(self, inventory, 6, x, 2, 6, &mut blocks);
+                put(self, inventory, 6, x, 3, 5, &mut blocks);
+            }
+            self.build_tool = BuildTool::Block;
+            self.piece_rotation = 0;
             self.build_tool = BuildTool::Block;
             self.notify(format!(
                 "Casa de prueba: {} bloques en {:.0},{:.0}",

@@ -171,7 +171,7 @@ voxel-realms/
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.2.0-mesh`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.3.0-build`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -194,7 +194,7 @@ actual antes de abrirlo.
 - Cubeta de agua y lava probadas: ambas caen y se extienden; la lava fluye más despacio y queda más espesa.
 - Árboles de malla con tronco, ramas y follaje revisados visualmente en el mundo plano.
 - Láminas grandes de agua revisadas sin el patrón de mosaico (ruido continuo y mayor profundidad mínima).
-- Casa de prueba construida con 108 bloques de 1 m: suelo de piedra, muros de madera, puerta, ventanas y tejado escalonado. Revisada en captura (`docs/casa.png`).
+- Casa de prueba construida con 118 piezas de 1 m: suelo de piedra, muros de madera, puerta, ventanas, techo y tejado a dos aguas con cuñas. Revisada en captura (`docs/casa.png`).
 - Bloques apilados comprobados sin parpadeo de caras coincidentes; la madera muestra tablones y juntas en el shader.
 - Pincel bloqueado para Madera/Hojas comprobado en la lógica de colocación.
 - Mallado del terreno y árboles con el aumento de polígonos compilado y validado en capturas.

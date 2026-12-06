@@ -156,3 +156,9 @@ voxel-realms/
 - Cubeta de agua probada: el agua cae, se extiende, se asienta y se desvanece en el borde; la lava usa su shader propio.
 - Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
 - `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).
+
+## Licencia
+
+AETHERIA se distribuye bajo la [Apache License 2.0](LICENSE).
+
+Copyright 2026 artekcl9-glitch.

@@ -2,6 +2,10 @@
 name = "voxel-realms"
 version = "0.1.0"
 edition = "2021"
+description = "AETHERIA - mundo continuo de construccion y exploracion en Rust"
+license = "Apache-2.0"
+repository = "https://github.com/artekcl9-glitch/AETHERIA"
+readme = "README.md"
 
 [dependencies]
 macroquad = "0.4.16"

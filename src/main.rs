@@ -119,6 +119,7 @@ struct Materials {
     water: Material,
     sky: Material,
     splash: Material,
+    lava: Material,
 }
 
 fn load_materials() -> Materials {
@@ -246,11 +247,36 @@ fn load_materials() -> Materials {
     )
     .expect("splash shader failed to compile");
 
+    let lava = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/lava.vert"),
+            fragment: include_str!("../shaders/lava.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                ..Default::default()
+            },
+            uniforms: vec![
+                UniformDesc::new("u_camera_pos", UniformType::Float3),
+                UniformDesc::new("u_fog_color", UniformType::Float3),
+                UniformDesc::new("u_fog_density", UniformType::Float1),
+                UniformDesc::new("u_exposure", UniformType::Float1),
+                UniformDesc::new("u_time", UniformType::Float1),
+            ],
+            textures: vec![],
+        },
+    )
+    .expect("lava shader failed to compile");
+
     Materials {
         terrain,
         water,
         sky,
         splash,
+        lava,
     }
 }
 
@@ -635,6 +661,8 @@ enum BuildTool {
     Sphere,
     Wall,
     Floor,
+    Water,
+    Lava,
 }
 
 impl BuildTool {
@@ -643,6 +671,8 @@ impl BuildTool {
             BuildTool::Sphere => "Pincel",
             BuildTool::Wall => "Pared",
             BuildTool::Floor => "Piso",
+            BuildTool::Water => "Cubeta de agua",
+            BuildTool::Lava => "Cubeta de lava",
         }
     }
 
@@ -650,9 +680,30 @@ impl BuildTool {
         match self {
             BuildTool::Sphere => BuildTool::Wall,
             BuildTool::Wall => BuildTool::Floor,
-            BuildTool::Floor => BuildTool::Sphere,
+            BuildTool::Floor => BuildTool::Water,
+            BuildTool::Water => BuildTool::Lava,
+            BuildTool::Lava => BuildTool::Sphere,
         }
     }
+
+    fn is_fluid(self) -> bool {
+        matches!(self, BuildTool::Water | BuildTool::Lava)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FluidKind {
+    Water,
+    Lava,
+}
+
+#[derive(Clone, Copy)]
+struct FluidPool {
+    kind: FluidKind,
+    center: Vec3,
+    surface_y: f32,
+    radius: f32,
+    depth: f32,
 }
 
 #[derive(Clone, Copy)]
@@ -781,6 +832,75 @@ fn push_box(
 
 /// Add a (optionally animated) ellipsoid to a mesh. Used for the player body,
 /// which keeps the smooth look instead of a blocky Minecraft avatar.
+fn push_fluid_pool(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    pool: &FluidPool,
+    lava: bool,
+) {
+    let segments = 28usize;
+    let color = if lava {
+        [255, 110, 25, 255]
+    } else {
+        [140, 205, 220, 255]
+    };
+    let y = pool.surface_y;
+    let r = pool.radius;
+    let base = vertices.len() as u16;
+
+    // Top disc (triangle fan), oriented upwards.
+    vertices.push(Vertex {
+        position: vec3(pool.center.x, y, pool.center.z),
+        uv: vec2(0.5, 0.5),
+        color,
+        normal: vec4(0.0, 1.0, 0.0, 0.0),
+    });
+    for i in 0..=segments {
+        let a = std::f32::consts::TAU * i as f32 / segments as f32;
+        let x = pool.center.x + a.cos() * r;
+        let z = pool.center.z + a.sin() * r;
+        vertices.push(Vertex {
+            position: vec3(x, y, z),
+            uv: vec2(a.cos() * 0.5 + 0.5, a.sin() * 0.5 + 0.5),
+            color,
+            normal: vec4(0.0, 1.0, 0.0, 0.0),
+        });
+    }
+    for i in 0..segments {
+        indices.extend_from_slice(&[
+            base,
+            base + 2 + i as u16,
+            base + 1 + i as u16,
+        ]);
+    }
+
+    // Side wall down to the ground.
+    let bottom = y - pool.depth;
+    for i in 0..segments {
+        let a0 = std::f32::consts::TAU * i as f32 / segments as f32;
+        let a1 = std::f32::consts::TAU * (i + 1) as f32 / segments as f32;
+        let am = (a0 + a1) * 0.5;
+        let x0 = pool.center.x + a0.cos() * r;
+        let z0 = pool.center.z + a0.sin() * r;
+        let x1 = pool.center.x + a1.cos() * r;
+        let z1 = pool.center.z + a1.sin() * r;
+        let normal = vec3(am.cos(), 0.0, am.sin());
+        add_quad(
+            vertices,
+            indices,
+            [
+                vec3(x0, y, z0),
+                vec3(x0, bottom, z0),
+                vec3(x1, bottom, z1),
+                vec3(x1, y, z1),
+            ],
+            normal,
+            color,
+            0.0,
+        );
+    }
+}
+
 fn push_ellipsoid(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u16>,
@@ -882,6 +1002,9 @@ struct Game {
     piece_rotation: i32,
     structures: Vec<Structure>,
     structure_mesh: Mesh,
+    fluid_water_mesh: Mesh,
+    fluid_lava_mesh: Mesh,
+    fluids: Vec<FluidPool>,
     third_person: bool,
 
     screenshot: Option<String>,
@@ -924,8 +1047,9 @@ impl Game {
         } else {
             None
         };
-        let force_first_person = std::env::var("AETHERIA_FIRST").is_ok()
-            || std::env::var("AETHERIA_CAM").is_ok();
+        // First person is the default for now. AETHERIA_THIRD=1 is only used
+        // for validation screenshots.
+        let start_third_person = std::env::var("AETHERIA_THIRD").is_ok();
         let screenshot_yaw = std::env::var("AETHERIA_YAW")
             .ok()
             .and_then(|v| v.parse::<f32>().ok());
@@ -986,7 +1110,18 @@ impl Game {
                 indices: Vec::new(),
                 texture: Some(texture.clone()),
             },
-            third_person: !force_first_person,
+            fluid_water_mesh: Mesh {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                texture: Some(texture.clone()),
+            },
+            fluid_lava_mesh: Mesh {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                texture: Some(texture.clone()),
+            },
+            fluids: Vec::new(),
+            third_person: start_third_person,
             screenshot,
             screenshot_frame,
             force_menu_frame,
@@ -1038,7 +1173,7 @@ impl Game {
         let cx = (hit.point.x * 2.0).round() * 0.5;
         let cz = (hit.point.z * 2.0).round() * 0.5;
         match self.build_tool {
-            BuildTool::Sphere => None,
+            BuildTool::Sphere | BuildTool::Water | BuildTool::Lava => None,
             BuildTool::Wall => {
                 let half = vec3(2.0, 1.5, 0.075);
                 Some((vec3(cx, hit.point.y + half.y + 0.02, cz), half, yaw))
@@ -1272,6 +1407,72 @@ impl Game {
         }
     }
 
+    fn fluid_surface(&self, hit: &world::RayHit) -> (Vec3, f32, f32) {
+        let x = (hit.point.x * 2.0).round() * 0.5;
+        let z = (hit.point.z * 2.0).round() * 0.5;
+        let ground = if hit.normal.y > 0.5 {
+            hit.point.y
+        } else {
+            self.world.surface_height(x, z)
+        };
+        (vec3(x, ground, z), ground + 0.28, 2.1)
+    }
+
+    fn place_fluid(&mut self, hit: &world::RayHit, kind: FluidKind) {
+        let (center, surface_y, radius) = self.fluid_surface(hit);
+        // Replace a pool of the same liquid in the same spot instead of
+        // stacking dozens of discs.
+        self.fluids.retain(|p| {
+            !(p.kind == kind
+                && (p.center.x - center.x).abs() < 0.55
+                && (p.center.z - center.z).abs() < 0.55)
+        });
+        self.fluids.push(FluidPool {
+            kind,
+            center,
+            surface_y,
+            radius,
+            depth: 0.45,
+        });
+        self.rebuild_fluids();
+        if kind == FluidKind::Water {
+            self.spawn_splash(
+                vec3(center.x, surface_y + 0.05, center.z),
+                20,
+                2.4,
+                false,
+            );
+        }
+        self.notify(match kind {
+            FluidKind::Water => "Cubeta de agua vertida",
+            FluidKind::Lava => "Cubeta de lava vertida",
+        });
+        self.place_cooldown = 0.25;
+    }
+
+    fn rebuild_fluids(&mut self) {
+        let mut wv: Vec<Vertex> = Vec::new();
+        let mut wi: Vec<u16> = Vec::new();
+        let mut lv: Vec<Vertex> = Vec::new();
+        let mut li: Vec<u16> = Vec::new();
+        for p in &self.fluids {
+            match p.kind {
+                FluidKind::Water => push_fluid_pool(&mut wv, &mut wi, p, false),
+                FluidKind::Lava => push_fluid_pool(&mut lv, &mut li, p, true),
+            }
+        }
+        self.fluid_water_mesh = Mesh {
+            vertices: wv,
+            indices: wi,
+            texture: Some(self.texture.clone()),
+        };
+        self.fluid_lava_mesh = Mesh {
+            vertices: lv,
+            indices: li,
+            texture: Some(self.texture.clone()),
+        };
+    }
+
     fn draw_build_preview(&self) {
         if self.build_tool == BuildTool::Sphere {
             return;
@@ -1279,6 +1480,24 @@ impl Game {
         let Some(hit) = self.hit else {
             return;
         };
+        if self.build_tool.is_fluid() {
+            let (c, y, r) = self.fluid_surface(&hit);
+            let col = if self.build_tool == BuildTool::Water {
+                Color::new(0.45, 0.82, 1.0, 0.95)
+            } else {
+                Color::new(1.0, 0.42, 0.12, 0.98)
+            };
+            let y = y + 0.04;
+            let segments = 40;
+            let mut prev = vec3(c.x + r, y, c.z);
+            for i in 1..=segments {
+                let a = i as f32 / segments as f32 * std::f32::consts::TAU;
+                let p = vec3(c.x + a.cos() * r, y, c.z + a.sin() * r);
+                draw_line_3d(prev, p, col);
+                prev = p;
+            }
+            return;
+        }
         let Some((center, half, yaw)) = self.piece_placement(&hit) else {
             return;
         };
@@ -1565,6 +1784,37 @@ impl Game {
             self.piece_rotation = 0;
             self.notify("Piezas de prueba colocadas");
         }
+        // Validation helper: place one water pool and one lava pool.
+        if std::env::var("AETHERIA_FLUIDS").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let side = vec3(yaw.cos(), 0.0, yaw.sin());
+            let ground = self.world.surface_height(p.x, p.z);
+            let mk = |point: Vec3| world::RayHit {
+                point,
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            self.place_fluid(
+                &mk(vec3(
+                    p.x + f.x * 5.0 + side.x * 2.0,
+                    ground,
+                    p.z + f.z * 5.0 + side.z * 2.0,
+                )),
+                FluidKind::Water,
+            );
+            self.place_fluid(
+                &mk(vec3(
+                    p.x + f.x * 8.0 - side.x * 2.0,
+                    ground,
+                    p.z + f.z * 8.0 - side.z * 2.0,
+                )),
+                FluidKind::Lava,
+            );
+            self.notify("Piscinas de prueba");
+        }
         // Validation helper: pour water into the sea in front of the camera.
         if std::env::var("AETHERIA_FX").is_ok() && self.frame == 8 {
             let sea = self.world.params.sea_level;
@@ -1830,34 +2080,54 @@ impl Game {
         let right_click = is_mouse_button_down(MouseButton::Right);
         if right_click && self.place_cooldown <= 0.0 {
             if let Some(hit) = self.hit {
-                if self.build_tool == BuildTool::Sphere {
-                    let stack = inventory.selected_stack();
-                    if stack.count > 0 {
-                        let radius = settings.brush;
-                        let center =
-                            hit.point + hit.normal * (radius * 0.70 + 0.22);
-                        let in_water = center.y < sea + 1.0
-                            && self.world.is_wet_column(center.x, center.z);
-                        let (min, max) =
-                            self.world.edit_sphere(center, radius, true, stack.substance);
-                        if in_water {
-                            self.spawn_splash(hit.point + hit.normal * 0.2, 8, 1.8, false);
+                match self.build_tool {
+                    BuildTool::Sphere => {
+                        let stack = inventory.selected_stack();
+                        if stack.count > 0 {
+                            let radius = settings.brush;
+                            let center =
+                                hit.point + hit.normal * (radius * 0.70 + 0.22);
+                            let in_water = center.y < sea + 1.0
+                                && self.world.is_wet_column(center.x, center.z);
+                            let (min, max) = self.world.edit_sphere(
+                                center,
+                                radius,
+                                true,
+                                stack.substance,
+                            );
+                            if in_water {
+                                self.spawn_splash(
+                                    hit.point + hit.normal * 0.2,
+                                    8,
+                                    1.8,
+                                    false,
+                                );
+                            }
+                            if self.world.mark_edited(min, max) {
+                                self.rebuild_water();
+                            }
+                            self.mark_dirty(min, max);
+                            inventory.consume_selected();
+                            self.notify(format!("Colocando {}", stack.substance.name()));
+                            self.place_cooldown = 0.20;
+                            self.hit = None;
+                        } else {
+                            self.notify("Ese espacio del inventario esta vacio");
+                            self.place_cooldown = 0.35;
                         }
-                        if self.world.mark_edited(min, max) {
-                            self.rebuild_water();
-                        }
-                        self.mark_dirty(min, max);
-                        inventory.consume_selected();
-                        self.notify(format!("Colocando {}", stack.substance.name()));
-                        self.place_cooldown = 0.20;
-                        self.hit = None;
-                    } else {
-                        self.notify("Ese espacio del inventario esta vacio");
-                        self.place_cooldown = 0.35;
                     }
-                } else {
-                    self.place_piece(&hit, inventory);
-                    self.hit = None;
+                    BuildTool::Wall | BuildTool::Floor => {
+                        self.place_piece(&hit, inventory);
+                        self.hit = None;
+                    }
+                    BuildTool::Water => {
+                        self.place_fluid(&hit, FluidKind::Water);
+                        self.hit = None;
+                    }
+                    BuildTool::Lava => {
+                        self.place_fluid(&hit, FluidKind::Lava);
+                        self.hit = None;
+                    }
                 }
             }
         }
@@ -2058,6 +2328,20 @@ impl Game {
             draw_mesh(&avatar);
         }
 
+        // ---- Lava pools ----------------------------------------------
+        if !self.fluid_lava_mesh.vertices.is_empty() {
+            gl_use_material(&materials.lava);
+            materials.lava.set_uniform("u_camera_pos", eye);
+            materials.lava.set_uniform("u_fog_color", sky.fog_color);
+            materials.lava.set_uniform(
+                "u_fog_density",
+                settings.fog * if sky.underwater { 2.4 } else { 1.0 },
+            );
+            materials.lava.set_uniform("u_exposure", settings.exposure);
+            materials.lava.set_uniform("u_time", self.elapsed);
+            draw_mesh(&self.fluid_lava_mesh);
+        }
+
         // ---- Water ----------------------------------------------------
         if std::env::var("AETHERIA_NOWATER").is_err() {
             gl_use_material(&materials.water);
@@ -2077,6 +2361,9 @@ impl Game {
             materials.water.set_uniform("u_time", self.elapsed);
             if !self.water_mesh.vertices.is_empty() {
                 draw_mesh(&self.water_mesh);
+            }
+            if !self.fluid_water_mesh.vertices.is_empty() {
+                draw_mesh(&self.fluid_water_mesh);
             }
         }
 
@@ -2292,41 +2579,36 @@ impl Game {
                 draw_circle(cx + 4.0, cy + 4.0, 3.0, Color::new(0.75, 0.98, 1.0, 0.85));
             }
 
-            if stack.count > 0 {
-                let txt = if stack.count > 999 {
-                    "999+".to_owned()
+            let txt = inventory.count_text(stack);
+            let dims = measure_text(&txt, None, 13, 1.0);
+            draw_text(
+                &txt,
+                x + slot - dims.width - 4.0,
+                y0 + slot - 4.0,
+                13.0,
+                if stack.count == 0 && !inventory.infinite {
+                    Color::new(0.62, 0.30, 0.25, 0.9)
                 } else {
-                    stack.count.to_string()
-                };
-                let dims = measure_text(&txt, None, 13, 1.0);
-                draw_text(
-                    &txt,
-                    x + slot - dims.width - 4.0,
-                    y0 + slot - 4.0,
-                    13.0,
-                    Color::new(0.98, 0.96, 0.88, 0.96),
-                );
-            } else {
-                draw_text(
-                    "0",
-                    x + slot - 11.0,
-                    y0 + slot - 4.0,
-                    13.0,
-                    Color::new(0.62, 0.30, 0.25, 0.9),
-                );
-            }
+                    Color::new(0.98, 0.96, 0.88, 0.96)
+                },
+            );
         }
 
         let selected = inventory.selected_stack();
-        let mode = if self.build_tool == BuildTool::Sphere {
-            "Modo Pincel   |   G cambiar a pared/piso".to_owned()
-        } else {
-            format!(
+        let mode = match self.build_tool {
+            BuildTool::Sphere => {
+                "Modo Pincel   |   G cambiar de herramienta".to_owned()
+            }
+            BuildTool::Water | BuildTool::Lava => format!(
+                "Modo {}   |   clic derecho para verter   |   G cambiar",
+                self.build_tool.label()
+            ),
+            BuildTool::Wall | BuildTool::Floor => format!(
                 "Modo {} de {}  {} grados   |   G cambiar   |   R rotar",
                 self.build_tool.label(),
                 selected.substance.name(),
                 self.piece_rotation * 90
-            )
+            ),
         };
         let mdims = measure_text(&mode, None, 14, 1.0);
         ui::shadow_text(
@@ -2543,8 +2825,13 @@ impl Game {
                 15.0,
                 Color::new(0.88, 0.89, 0.84, 0.96),
             );
+            let count_txt = if inventory.infinite {
+                "inf".to_owned()
+            } else {
+                format!("x{}", inventory.count_text(&stack))
+            };
             ui::right_text(
-                &format!("x{}", stack.count),
+                &count_txt,
                 cx + slot_w - 9.0,
                 cy + slot_h - 8.0,
                 14.0,
@@ -2562,9 +2849,9 @@ impl Game {
             }
         }
 
-        // Separate build-tool items.
+        // Separate build-tool and fluid items.
         ui::text_at(
-            "HERRAMIENTAS DE CONSTRUCCION",
+            "HERRAMIENTAS Y FLUIDOS",
             x0,
             py + 382.0,
             16.0,
@@ -2578,11 +2865,17 @@ impl Game {
             (base.b + 0.16).min(1.0),
             1.0,
         );
-        let tool_w = 236.0f32;
-        let tool_gap = 18.0f32;
+        let tool_w = (grid_w - 4.0 * 12.0) / 5.0;
+        let tool_gap = 12.0f32;
         let tool_h = 110.0f32;
-        let tools = [BuildTool::Sphere, BuildTool::Wall, BuildTool::Floor];
-        let tools_w = 3.0 * tool_w + 2.0 * tool_gap;
+        let tools = [
+            BuildTool::Sphere,
+            BuildTool::Wall,
+            BuildTool::Floor,
+            BuildTool::Water,
+            BuildTool::Lava,
+        ];
+        let tools_w = 5.0 * tool_w + 4.0 * tool_gap;
         let tx0 = px + (panel_w - tools_w) * 0.5;
         let ty = py + 400.0;
         for (k, tool) in tools.iter().enumerate() {
@@ -2618,12 +2911,12 @@ impl Game {
                 },
             );
             let label = tool.label();
-            let ld = measure_text(label, None, 17, 1.0);
+            let ld = measure_text(label, None, 15, 1.0);
             draw_text(
                 label,
                 rect.x + (rect.w - ld.width) * 0.5,
-                ty + 24.0,
-                17.0,
+                ty + 22.0,
+                15.0,
                 Color::new(0.94, 0.92, 0.84, 0.98),
             );
             let cx = rect.x + rect.w * 0.5;
@@ -2661,18 +2954,39 @@ impl Game {
                     draw_line(p2.x, p2.y, p3.x, p3.y, 1.0, dark);
                     draw_line(p3.x, p3.y, p0.x, p0.y, 1.0, dark);
                 }
+                BuildTool::Water | BuildTool::Lava => {
+                    let liquid = if *tool == BuildTool::Water {
+                        Color::new(0.28, 0.66, 0.96, 1.0)
+                    } else {
+                        Color::new(1.0, 0.36, 0.06, 1.0)
+                    };
+                    let metal = Color::new(0.58, 0.59, 0.62, 1.0);
+                    let metal_dark = Color::new(0.30, 0.31, 0.33, 1.0);
+                    draw_circle_lines(cx, ty + 42.0, 12.0, 1.6, metal_dark);
+                    draw_rectangle(cx - 14.0, ty + 40.0, 28.0, 32.0, metal);
+                    draw_rectangle(cx - 11.0, ty + 46.0, 22.0, 21.0, liquid);
+                    draw_rectangle_lines(
+                        cx - 14.0,
+                        ty + 40.0,
+                        28.0,
+                        32.0,
+                        1.0,
+                        metal_dark,
+                    );
+                    draw_rectangle(cx - 16.0, ty + 38.0, 32.0, 3.0, metal_dark);
+                }
             }
-            let hint = if *tool == BuildTool::Sphere {
-                "esfera de materia"
-            } else {
-                "R: girar 90 grados"
+            let hint = match *tool {
+                BuildTool::Sphere => "esfera de materia",
+                BuildTool::Wall | BuildTool::Floor => "R: girar 90 grados",
+                BuildTool::Water | BuildTool::Lava => "clic derecho: verter",
             };
-            let hd = measure_text(hint, None, 12, 1.0);
+            let hd = measure_text(hint, None, 11, 1.0);
             draw_text(
                 hint,
                 rect.x + (rect.w - hd.width) * 0.5,
                 ty + 100.0,
-                12.0,
+                11.0,
                 Color::new(0.58, 0.64, 0.62, 0.95),
             );
             if hover {
@@ -2687,7 +3001,7 @@ impl Game {
         }
 
         ui::text_at(
-            "Las piezas usan la materia elegida y gastan 1 unidad.",
+            "Las piezas usan la materia elegida; todos los items son infinitos por ahora.",
             px + 40.0,
             py + panel_h - 36.0,
             13.0,

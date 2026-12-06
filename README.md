@@ -16,11 +16,13 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 - Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
-- **Piezas rectas como herramientas separadas**: en el inventario aparecen **Pincel**, **Pared** y **Piso** en su propia fila. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada (y gastan 1 unidad), se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
+- **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Pared**, **Piso**, **Cubeta de agua** y **Cubeta de lava** en su propia fila. Las paredes y pisos son finos y no voxélicos, usan la materia seleccionada, se giran en pasos de 90° con `R`, tienen vista previa y colisión (se puede caminar sobre los pisos y las paredes bloquean el paso).
+- **Cubetas de agua y lava**: con clic derecho vierten una piscina animada en el suelo; el agua usa el shader de agua y la lava tiene un shader propio con vetas incandescentes.
+- **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
-- **Pantalla de inventario** (`E` o `I`): los 10 espacios de materia en grande, con nombre, cantidad y selección con un clic, más la fila de herramientas **Pincel / Pared / Piso**.
+- **Pantalla de inventario** (`E` o `I`): los 10 espacios de materia en grande, con nombre, cantidad y selección con un clic, más la fila de herramientas **Pincel / Pared / Piso / Cubeta de agua / Cubeta de lava**.
 - **Menú de control del mundo** (`Tab` / `Esc`): semilla, regenerar, hora y velocidad del tiempo, nivel del mar, amplitud del relieve, cuevas, distancia de dibujado, niebla, exposición, gravedad, pincel, sensibilidad (pensada para touchpad), vuelo e inversión del ratón.
-- **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. `V` alterna tercera/primera persona; también se cambia desde el menú.
+- **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. Por ahora el juego arranca en **primera persona**; `V` activa la tercera persona con el avatar (también se cambia desde el menú).
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
 - **Agua con volumen real**: el agua solo se dibuja donde existe. Un agujero seco ya no muestra agua aunque baje por debajo del nivel del mar; si el hueco conecta de verdad con el mar, el agua se drena hacia él, lo rellena y salpica.
 - **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y cortinas de gotas mientras un hueco se está inundando.
@@ -28,9 +30,11 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 
 ![Piezas rectas: paredes y pisos](docs/piezas.png)
 
+![Cubetas de agua y lava](docs/fluidos.png)
+
 ![Menú de control del mundo](docs/menu-mundo.png)
 
-![Inventario de 10 espacios](docs/inventario.png)
+![Inventario de 10 espacios + herramientas y fluidos](docs/inventario.png)
 
 ![Filtración y salpicaduras](docs/agua.png)
 
@@ -86,8 +90,8 @@ cargo build --release
 | Activar/desactivar vuelo | `F` |
 | Cambiar cámara (tercera/primera persona) | `V` |
 | Excavar | Clic izquierdo |
-| Colocar materia / pieza | Clic derecho |
-| Cambiar herramienta (Pincel / Pared / Piso) | `G` o clic en el inventario |
+| Colocar materia / pieza / verter fluido | Clic derecho |
+| Cambiar herramienta (Pincel / Pared / Piso / Cubeta de agua / Cubeta de lava) | `G` o clic en el inventario |
 | Rotar la pieza 90° | `R` |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
 | Abrir/cerrar inventario | `E` o `I` |
@@ -95,7 +99,7 @@ cargo build --release
 | Menú del mundo | `Tab` o `Esc` |
 | Depuración (coordenadas, chunks, objetivo) | `F3` |
 
-Al arrancar, el jugador se ve en **tercera persona**; `V` pasa a primera persona (el avatar se oculta). Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
+Al arrancar, el jugador está en **primera persona**; `V` activa la tercera persona (con avatar). Todos los items son **infinitos** por ahora. Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
 
 ## Estructura del proyecto
 
@@ -106,6 +110,7 @@ voxel-realms/
 ├── shaders/
 │   ├── terrain.vert/.frag # terreno, iluminación, niebla y detalle procedural
 │   ├── water.vert/.frag   # agua animada con Fresnel y espuma
+│   ├── lava.vert/.frag    # lava incandescente procedural
 │   ├── splash.vert/.frag  # partículas de salpicaduras
 │   └── sky.vert/.frag     # cielo, sol, luna, estrellas y nubes
 ├── src/
@@ -129,6 +134,8 @@ voxel-realms/
 - El **modo plano** rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y los árboles se desactivan.
 - Las **piezas rectas** son cajas finas con giro de 90°. Se mallan con 6 caras y su collider se mantiene alineado a los ejes (AABB), por eso las paredes bloquean y los pisos sostienen al jugador sin simulación extra.
 - El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
+- Las **cubetas** crean una piscina local (disco + pared lateral). El agua reutiliza el material de agua; la lava usa un material propio con un patrón procedural incandescente y una pequeña ondulación en el vertex shader.
+- El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
 - La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
 
@@ -138,6 +145,8 @@ voxel-realms/
 - Shaders validados con `glslangValidator`.
 - Renderizado y capturas verificadas con Xvfb + Mesa/llvmpipe (modo software), incluyendo mundo plano, avatar en tercera persona, piezas rectas, menú, inventario y efectos de agua.
 - Corregida la orientación vertical del cielo: antes el eje Y del quad de pantalla estaba invertido y las nubes aparecían abajo; ahora el cénit y las nubes quedan arriba al mirar hacia arriba o al subir la cámara.
-- Inventario comprobado: 10 espacios, con `0` mapeado al décimo.
+- Inventario comprobado: 10 espacios de materia, con `0` mapeado al décimo, más las herramientas y cubetas separadas. Todos los contadores muestran `inf` en el modo de prueba.
+- Primera persona por defecto; tercera persona con avatar mediante `V`.
+- Cubetas de agua y lava probadas: piscina de agua con el shader de agua y piscina de lava con shader propio.
 - Sensibilidad por defecto: `0.1000` rad/píxel, con deslizador de `0.0100` a `0.3000` para touchpads.
 - `cargo test --release`: 6 pruebas (mundo plano, colisión de pared, apoyo sobre piso, y tres de agua: agujero seco, agujero profundo bajo el mar y brecha costera que sí inunda).

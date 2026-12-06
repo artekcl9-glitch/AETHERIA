@@ -116,6 +116,8 @@ pub struct ItemStack {
 pub struct Inventory {
     pub slots: [ItemStack; INV_SLOTS],
     pub selected: usize,
+    /// Temporary testing mode: nothing is consumed and the UI shows "inf".
+    pub infinite: bool,
 }
 
 impl Inventory {
@@ -132,7 +134,11 @@ impl Inventory {
                 _ => 48,
             };
         }
-        Self { slots, selected: 0 }
+        Self {
+            slots,
+            selected: 0,
+            infinite: true,
+        }
     }
 
     pub fn selected_stack(&self) -> ItemStack {
@@ -152,7 +158,7 @@ impl Inventory {
     }
 
     pub fn add(&mut self, substance: Substance, amount: u32) {
-        if amount == 0 {
+        if amount == 0 || self.infinite {
             return;
         }
         if let Some(stack) = self
@@ -166,11 +172,25 @@ impl Inventory {
 
     /// Consume one item from the selected slot. Returns false when empty.
     pub fn consume_selected(&mut self) -> bool {
+        if self.infinite {
+            return true;
+        }
         if self.slots[self.selected].count > 0 {
             self.slots[self.selected].count -= 1;
             true
         } else {
             false
+        }
+    }
+
+    /// Text shown for a stack count in the hotbar/inventory.
+    pub fn count_text(&self, stack: &ItemStack) -> String {
+        if self.infinite {
+            "inf".to_owned()
+        } else if stack.count > 999 {
+            "999+".to_owned()
+        } else {
+            stack.count.to_string()
         }
     }
 

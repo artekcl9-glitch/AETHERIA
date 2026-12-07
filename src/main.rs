@@ -33,10 +33,10 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.7.3-agua";
+const GAME_BUILD: &str = "0.7.4-agua";
 
-// Finite bucket charges. The world sea stays as landscape water, but the
-// player bucket is a finite tool that refills by standing in water.
+// Finite bucket charges. The world sea stays as landscape water; the player
+// bucket is a finite tool and only refills by draining a local puddle.
 const WATER_MAX_CHARGES: u8 = 8;
 const LAVA_MAX_CHARGES: u8 = 4;
 const WATER_POUR_VOLUME: f32 = 1.2;
@@ -913,6 +913,7 @@ struct Waterfall {
     top: f32,
     bottom: f32,
     life: f32,
+    max_life: f32,
     acc: f32,
 }
 
@@ -968,6 +969,13 @@ enum FluidKind {
 const SIM_N: usize = 96;
 const SIM_CELL: f32 = 0.25;
 
+/// Depth in metres for a finite volume spread over `cells` simulation cells.
+/// Kept separate from `FluidSim` so the unit conversion is testable without a
+/// GPU texture.
+fn fluid_depth(total_volume: f32, cells: usize) -> f32 {
+    total_volume / (cells as f32 * SIM_CELL * SIM_CELL)
+}
+
 struct FluidSim {
     kind: FluidKind,
     ox: f32,
@@ -1008,8 +1016,8 @@ impl FluidSim {
 
     fn min_depth(&self) -> f32 {
         match self.kind {
-            FluidKind::Water => 0.080,
-            FluidKind::Lava => 0.160,
+            FluidKind::Water => 0.025,
+            FluidKind::Lava => 0.040,
         }
     }
 
@@ -1103,8 +1111,8 @@ impl FluidSim {
 
     fn add_fluid(&mut self, target: Vec3, total_volume: f32) {
         let r = match self.kind {
-            FluidKind::Water => 1.45f32,
-            FluidKind::Lava => 1.10f32,
+            FluidKind::Water => 0.80f32,
+            FluidKind::Lava => 0.70f32,
         };
         // Distribute a finite bucket volume over the pour footprint instead of
         // adding the same depth to every cell (which created an effectively
@@ -1123,7 +1131,11 @@ impl FluidSim {
         if cells == 0 {
             return;
         }
-        let per_cell = total_volume / cells as f32;
+        // depth is metres per cell, so the volume has to be divided by the
+        // actual footprint area (cells * cell_area), not just by the number of
+        // cells. The old version produced a volume `cell_area` times smaller
+        // and the water ended up as a 3 cm film.
+        let per_cell = fluid_depth(total_volume, cells);
         for z in 0..SIM_N {
             for x in 0..SIM_N {
                 let cx = self.ox + (x as f32 + 0.5) * SIM_CELL;
@@ -1137,6 +1149,30 @@ impl FluidSim {
             }
         }
         self.dirty = true;
+    }
+
+    fn volume(&self) -> f32 {
+        self.depth.iter().sum::<f32>() * SIM_CELL * SIM_CELL
+    }
+
+    /// Remove exactly `volume` cubic metres, lowering the whole pool
+    /// proportionally so its shape is preserved. Returns false (and changes
+    /// nothing) when the pool does not hold enough water for a full charge.
+    fn take_volume(&mut self, volume: f32) -> bool {
+        let total = self.volume();
+        if total + 1.0e-4 < volume {
+            return false;
+        }
+        let keep = ((total - volume) / total).clamp(0.0, 1.0);
+        for i in 0..SIM_N * SIM_N {
+            self.depth[i] *= keep;
+            if self.depth[i] <= 0.004 {
+                self.depth[i] = 0.0;
+                self.active[i] = false;
+            }
+        }
+        self.dirty = true;
+        true
     }
 
     fn ensure_floor(&mut self, world: &World, i: usize) {
@@ -1282,6 +1318,47 @@ impl FluidSim {
         }
     }
 
+    /// Ledges where a wet cell spills into a dry, much lower neighbour. The
+    /// renderer draws a curtain there and the game emits falling droplets.
+    fn flow_drops(&self) -> Vec<(f32, f32, f32, f32)> {
+        let n = SIM_N;
+        let mut out = Vec::new();
+        for z in 0..n {
+            for x in 0..n {
+                let i = z * n + x;
+                if self.depth[i] <= 0.06 || self.floor[i].is_nan() {
+                    continue;
+                }
+                let surf = self.floor[i] + self.depth[i];
+                let neighbours = [
+                    (x.wrapping_sub(1), z, x > 0),
+                    (x + 1, z, x + 1 < n),
+                    (x, z.wrapping_sub(1), z > 0),
+                    (x, z + 1, z + 1 < n),
+                ];
+                for (nx, nz, ok) in neighbours {
+                    if !ok {
+                        continue;
+                    }
+                    let ni = nz * n + nx;
+                    if self.depth[ni] > 0.02 || self.floor[ni].is_nan() {
+                        continue;
+                    }
+                    let drop = self.floor[i] - self.floor[ni];
+                    if drop > 0.45 && surf - self.floor[ni] > 0.55 {
+                        let wx = self.ox + (nx as f32 + 0.5) * SIM_CELL;
+                        let wz = self.oz + (nz as f32 + 0.5) * SIM_CELL;
+                        out.push((wx, wz, surf, self.floor[ni] + 0.02));
+                        if out.len() >= 12 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     fn rebuild_mesh(&mut self, texture: &Texture2D) {
         let n = SIM_N;
         let stride = n + 1;
@@ -1313,7 +1390,10 @@ impl FluidSim {
         // 25 cm tile steps that made big water sheets look segmented. Only do
         // it when the surface is nearly level so waterfalls/terraces keep their
         // shape.
-        let flat_level = if wet_cells > 0 && surface_max - surface_min < 1.2 {
+        // Only collapse sub-decimetre tile noise. A wider flat level used to
+        // lift the whole puddle to an average height, so on any slope the water
+        // could end up under the terrain (invisible) or floating above it.
+        let flat_level = if wet_cells > 0 && surface_max - surface_min < 0.08 {
             Some(surface_sum / wet_cells as f32)
         } else {
             None
@@ -1355,7 +1435,7 @@ impl FluidSim {
             }
         }
         let (color, min_alpha, fade_scale) = match self.kind {
-            FluidKind::Water => ([150, 205, 215, 255], 0.0f32, 1.5f32),
+            FluidKind::Water => ([150, 205, 215, 255], 0.22f32, 0.80f32),
             FluidKind::Lava => ([255, 110, 25, 255], 0.55f32, 1.2f32),
         };
         let calpha = |x: usize, z: usize| -> u8 {
@@ -1402,10 +1482,9 @@ impl FluidSim {
                     }
                 }
                 // A thin film does not need a dark side wall.
-                if self.depth[i] <= 0.10 {
+                if self.depth[i] <= 0.04 {
                     continue;
                 }
-                let bottom = self.floor[i] - 0.30;
                 let neighbours = [
                     (x.wrapping_sub(1), z, x > 0, vec3(-1.0, 0.0, 0.0)),
                     (x + 1, z, x + 1 < n, vec3(1.0, 0.0, 0.0)),
@@ -1416,6 +1495,16 @@ impl FluidSim {
                     let wet = ok && self.depth[nz * n + nx] > 0.004;
                     if wet {
                         continue;
+                    }
+                    // If the neighbour floor is lower, extend the wall down to
+                    // it so water reads as a curtain falling over the ledge
+                    // instead of a floating 30 cm skirt.
+                    let mut bottom = self.floor[i] - 0.30;
+                    if ok {
+                        let nf = self.floor[nz * n + nx];
+                        if !nf.is_nan() && nf + 0.02 < bottom {
+                            bottom = nf + 0.02;
+                        }
                     }
                     let q = match (nx, nz) {
                         (_, _) if normal.x < 0.0 => [
@@ -3500,7 +3589,7 @@ impl Game {
         let wet = self.world.is_wet_column(center.x, center.z);
 
         if kind == FluidKind::Water && self.water_charges == 0 {
-            self.notify("Cubeta de agua vacia: sumergete en agua para recargarla");
+            self.notify("Cubeta de agua vacia: sumergete en un charco propio para recargarla");
             self.place_cooldown = 0.35;
             return;
         }
@@ -3525,7 +3614,10 @@ impl Game {
             return;
         }
         // A water bucket in the sea/river just merges with the natural water.
+        // It still spends a charge: the bucket is finite even when the target
+        // is already wet.
         if kind == FluidKind::Water && wet && center.y <= sea + 0.08 {
+            self.water_charges = self.water_charges.saturating_sub(1);
             self.spawn_splash(
                 vec3(center.x, sea + 0.08, center.z),
                 18,
@@ -3560,6 +3652,10 @@ impl Game {
             }
         }
         if kind == FluidKind::Water {
+            // Visual falling stream from the bucket down to the target.
+            let top = self.player.eye().y + 0.10;
+            let bottom = self.water_bottom(center.x, center.z, top);
+            self.add_fall_fx(center.x, center.z, top, bottom, 1.1);
             self.spawn_splash(
                 vec3(center.x, center.y + 0.45, center.z),
                 24,
@@ -3574,7 +3670,12 @@ impl Game {
                 .filter(|sim| sim.kind == kind)
                 .flat_map(|sim| sim.depth.iter())
                 .sum();
-            println!("pour {:?} at {:?} depth_sum {:.3}", kind, center, sum);
+            println!(
+                "pour {:?} at {:?} volume {:.3} m3",
+                kind,
+                center,
+                sum * SIM_CELL * SIM_CELL
+            );
         }
         self.notify(match kind {
             FluidKind::Water => "Cubeta de agua vertida",
@@ -3586,14 +3687,19 @@ impl Game {
     fn update_fluid_sims(&mut self, dt: f32) {
         let sea = self.world.params.sea_level;
         let texture = self.texture.clone();
+        let mut falls = Vec::new();
         for sim in &mut self.fluid_sims {
             sim.step(&self.world, &texture, dt);
-            if sim.kind == FluidKind::Water
-                && sim.merge_natural(&self.world, sea)
-            {
-                sim.rebuild_mesh(&texture);
-                sim.dirty = false;
+            if sim.kind == FluidKind::Water {
+                falls.extend(sim.flow_drops());
+                if sim.merge_natural(&self.world, sea) {
+                    sim.rebuild_mesh(&texture);
+                    sim.dirty = false;
+                }
             }
+        }
+        for (x, z, top, bottom) in falls.into_iter().take(12) {
+            self.add_fall_fx(x, z, top, bottom, 2.5);
         }
     }
 
@@ -3603,26 +3709,34 @@ impl Game {
             return;
         }
         let eye = self.player.eye();
-        let sea = self.world.params.sea_level;
-        let in_natural = self.world.is_wet_column(eye.x, eye.z)
-            && self.player.pos.y < sea + 0.10;
-        let in_local = self.fluid_sims.iter().any(|sim| {
+        // Refill only from a local pool, and take the same volume back out of
+        // that pool. Natural sea/river water is landscape, not a free source:
+        // the bucket is finite and water is conserved.
+        let source = self.fluid_sims.iter().position(|sim| {
             sim.kind == FluidKind::Water
                 && sim
                     .surface_at_world(eye.x, eye.z)
                     .map_or(false, |s| self.player.pos.y < s + 0.10)
+                && sim.volume() + 1.0e-4 >= WATER_POUR_VOLUME
         });
-        if !in_natural && !in_local {
+        let Some(source) = source else {
             self.bucket_refill_timer = 0.0;
             return;
-        }
+        };
         self.bucket_refill_timer += dt;
         if self.bucket_refill_timer >= 0.7 {
             self.bucket_refill_timer = 0.0;
-            self.water_charges = (self.water_charges + 1).min(WATER_MAX_CHARGES);
-            if self.water_charges == WATER_MAX_CHARGES {
-                self.notify("Cubeta de agua llena");
+            let texture = self.texture.clone();
+            if let Some(sim) = self.fluid_sims.get_mut(source) {
+                if sim.take_volume(WATER_POUR_VOLUME) {
+                    sim.rebuild_mesh(&texture);
+                    sim.dirty = false;
+                } else {
+                    return;
+                }
             }
+            self.water_charges = (self.water_charges + 1).min(WATER_MAX_CHARGES);
+            self.notify("Cubeta de agua recargada (el charco baja)");
         }
     }
 
@@ -3850,20 +3964,23 @@ impl Game {
         2.0
     }
 
-    fn add_waterfall(&mut self, x: f32, z: f32, top: f32) {
-        if self
-            .waterfalls
-            .iter()
-            .any(|w| (w.x - x).abs() < 1.6 && (w.z - z).abs() < 1.6)
-        {
+    fn add_fall_fx(&mut self, x: f32, z: f32, top: f32, bottom: f32, life: f32) {
+        if top - bottom < 0.35 {
             return;
         }
-        let bottom = self.water_bottom(x, z, top);
-        if top - bottom < 0.4 {
+        if let Some(w) = self
+            .waterfalls
+            .iter_mut()
+            .find(|w| (w.x - x).abs() < 1.2 && (w.z - z).abs() < 1.2)
+        {
+            // An ongoing spill keeps its stream alive; a bucket pour refreshes
+            // it without shortening a longer leak.
+            w.life = w.life.max(life);
+            w.max_life = w.max_life.max(life);
             return;
         }
         // A small curtain of three leaking points instead of a single thread.
-        for (k, (ox, oz)) in [(0.0f32, 0.0f32), (0.55, 0.28), (-0.50, 0.34)]
+        for (k, (ox, oz)) in [(0.0f32, 0.0f32), (0.50, 0.26), (-0.46, 0.30)]
             .iter()
             .enumerate()
         {
@@ -3874,10 +3991,16 @@ impl Game {
                 z: bz,
                 top,
                 bottom: self.water_bottom(bx, bz, top).max(bottom - 0.5),
-                life: 10.0,
+                life,
+                max_life: life,
                 acc: k as f32 * 0.35,
             });
         }
+    }
+
+    fn add_waterfall(&mut self, x: f32, z: f32, top: f32) {
+        let bottom = self.water_bottom(x, z, top);
+        self.add_fall_fx(x, z, top, bottom, 10.0);
         self.notify("El agua se abre paso por el hueco");
     }
 
@@ -3943,7 +4066,7 @@ impl Game {
         let mut waterfalls = std::mem::take(&mut self.waterfalls);
         for wf in &mut waterfalls {
             wf.life -= dt;
-            wf.acc += dt * 60.0;
+            wf.acc += dt * 90.0;
             while wf.acc >= 1.0 {
                 wf.acc -= 1.0;
                 if self.particles.len() > 1400 {
@@ -3994,11 +4117,30 @@ impl Game {
     }
 
     fn draw_water_fx(&self, materials: &Materials, right: Vec3, up: Vec3) {
-        if self.particles.is_empty() {
+        if self.particles.is_empty() && self.waterfalls.is_empty() {
             return;
         }
-        let mut vertices: Vec<Vertex> = Vec::with_capacity(self.particles.len() * 4);
-        let mut indices: Vec<u16> = Vec::with_capacity(self.particles.len() * 6);
+        let mut vertices: Vec<Vertex> = Vec::with_capacity(self.particles.len() * 4 + 64);
+        let mut indices: Vec<u16> = Vec::with_capacity(self.particles.len() * 6 + 96);
+        // A visible falling stream, not just sparse droplets. Two crossed
+        // camera-facing ribbons give the pour/leak a continuous column.
+        let width = 0.10;
+        for wf in &self.waterfalls {
+            let alpha = ((wf.life / wf.max_life).min(1.0) * 0.58).clamp(0.0, 0.58);
+            let col = [150u8, 205, 225, (alpha * 255.0) as u8];
+            let h1 = vec3(right.x, 0.0, right.z) * width;
+            let h2 = vec3(-right.z, 0.0, right.x) * width;
+            for h in [h1, h2] {
+                let n = h.cross(vec3(0.0, 1.0, 0.0)).normalize_or_zero();
+                let q = [
+                    vec3(wf.x - h.x, wf.bottom, wf.z - h.z),
+                    vec3(wf.x + h.x, wf.bottom, wf.z + h.z),
+                    vec3(wf.x + h.x, wf.top, wf.z + h.z),
+                    vec3(wf.x - h.x, wf.top, wf.z - h.z),
+                ];
+                add_quad(&mut vertices, &mut indices, q, n, col, 0.0);
+            }
+        }
         for p in &self.particles {
             if vertices.len() + 4 > 60_000 {
                 break;
@@ -4393,28 +4535,23 @@ impl Game {
                 self.notify("Lava vertida en el agua natural");
             }
         }
-        // Validation helper: finite bucket starts at 1/8 and refills in water.
+        // Validation helper: pour one charge at the player's feet, empty the
+        // bucket, and stand in the local pool so the conservative refill runs.
         if std::env::var("AETHERIA_BUCKETTEST").is_ok() && self.frame == 8 {
-            self.water_charges = 1;
             let p = self.player.pos;
-            let sea = self.world.params.sea_level;
-            let mut found = None;
-            'find: for r in 2..40 {
-                for i in 0..72 {
-                    let a = i as f32 / 72.0 * std::f32::consts::TAU;
-                    let x = p.x + a.cos() * r as f32;
-                    let z = p.z + a.sin() * r as f32;
-                    if self.world.is_wet_column(x, z) {
-                        found = Some((x, z));
-                        break 'find;
-                    }
-                }
-            }
-            if let Some((x, z)) = found {
-                self.player.pos = vec3(x, sea - 0.35, z);
-                self.player.flying = false;
-                self.notify("Cubeta 1/8; sumergida para recargar");
-            }
+            let ground = self.world.surface_height(p.x, p.z);
+            let hit = world::RayHit {
+                point: vec3(p.x, ground, p.z),
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            self.water_charges = 8;
+            self.place_fluid(&hit, FluidKind::Water);
+            self.water_charges = 0;
+            self.player.pos = vec3(p.x, ground + 0.02, p.z);
+            self.player.flying = false;
+            self.notify("Cubeta 0/8; charco local para recargar");
         }
         // Validation helper: plant a tree in front and check the pick ray.
         if std::env::var("AETHERIA_TREETEST").is_ok() && self.frame == 8 {
@@ -4467,6 +4604,64 @@ impl Game {
             );
             self.notify("Piscinas de prueba");
         }
+        // Validation helper: dig a basin and pour water at its rim, so the
+        // flow has to run downhill and fall over the lip.
+        if std::env::var("AETHERIA_WATERPIT").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let f = vec3(self.player.yaw.sin(), 0.0, -self.player.yaw.cos());
+            let base = p + f * 7.5;
+            let ground = self.world.surface_height(base.x, base.z);
+            let (min, max) = self.world.edit_sphere(
+                vec3(base.x, ground - 1.6, base.z),
+                2.0,
+                false,
+                Substance::Grass,
+            );
+            self.mark_dirty(min, max);
+            let rim = vec3(base.x + 2.15, ground, base.z);
+            let rim_ground = self.world.surface_height(rim.x, rim.z);
+            let hit = world::RayHit {
+                point: vec3(rim.x, rim_ground, rim.z),
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            self.water_charges = 8;
+            self.place_fluid(&hit, FluidKind::Water);
+            self.player.pos = base + vec3(0.0, 9.0, 7.5);
+            self.player.flying = true;
+            self.player.pitch = -0.72;
+            self.notify("Prueba: charco sobre una cuenca");
+        }
+        // Validation helper: a raised stone mound with water on top, so the
+        // stream has to run over the edge and fall.
+        if std::env::var("AETHERIA_WATERFALL").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let f = vec3(self.player.yaw.sin(), 0.0, -self.player.yaw.cos());
+            let base = p + f * 8.5;
+            let ground = self.world.surface_height(base.x, base.z);
+            let (min, max) = self.world.edit_sphere(
+                vec3(base.x, ground + 1.15, base.z),
+                2.1,
+                true,
+                Substance::Stone,
+            );
+            self.mark_dirty(min, max);
+            let top = self.world.surface_height(base.x, base.z);
+            let hit = world::RayHit {
+                point: vec3(base.x, top, base.z),
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Stone,
+                distance: 0.0,
+            };
+            self.water_charges = 8;
+            self.place_fluid(&hit, FluidKind::Water);
+            self.place_fluid(&hit, FluidKind::Water);
+            self.player.pos = base + vec3(0.0, 4.0, 8.5);
+            self.player.flying = true;
+            self.player.pitch = -0.38;
+            self.notify("Prueba: agua cayendo por un monticulo");
+        }
         // Validation helper: water and lava in the same spot (contact + visuals).
         if std::env::var("AETHERIA_MIXTEST").is_ok() && self.frame == 8 {
             let p = self.player.pos;
@@ -4513,6 +4708,7 @@ impl Game {
                     top: sea + 6.0,
                     bottom: sea,
                     life: 60.0,
+                    max_life: 60.0,
                     acc: 0.0,
                 });
                 self.spawn_splash(vec3(x, sea + 0.05, z), 60, 3.6, false);
@@ -5666,7 +5862,7 @@ impl Game {
                 self.piece_rotation * 90
             ),
             BuildTool::Water => format!(
-                "Modo Cubeta de agua {}/{}   |   clic derecho   |   recarga sumergiendote",
+                "Modo Cubeta de agua {}/{}   |   clic derecho   |   recarga en tus charcos",
                 self.water_charges, WATER_MAX_CHARGES
             ),
             BuildTool::Lava => format!(
@@ -6162,7 +6358,7 @@ impl Game {
                 BuildTool::Stairs => "R: orientar la escalera",
                 BuildTool::Roof => "R: orientar la pendiente",
                 BuildTool::Wall | BuildTool::Floor => "R: girar 90 grados",
-                BuildTool::Water => "finita; recarga en agua",
+                BuildTool::Water => "finita; recarga en tus charcos",
                 BuildTool::Lava => "finita; no se recarga",
                 BuildTool::Tree => "clic derecho: plantar",
             };
@@ -6186,7 +6382,7 @@ impl Game {
         }
 
         ui::text_at(
-            "Las materias son infinitas por ahora; las cubetas de agua/lava tienen carga finita.",
+            "Las materias son infinitas por ahora; las cubetas son finitas y el agua solo se recupera de tus charcos.",
             px + 40.0,
             py + panel_h - 36.0,
             13.0,
@@ -6985,6 +7181,8 @@ async fn main() {
         "AETHERIA_TREETEST",
         "AETHERIA_FLOOD",
         "AETHERIA_FLUIDS",
+        "AETHERIA_WATERPIT",
+        "AETHERIA_WATERFALL",
         "AETHERIA_LAVATEST",
         "AETHERIA_MIXTEST",
         "AETHERIA_BUCKETTEST",
@@ -7166,6 +7364,20 @@ mod construction_tests {
             substance: Substance::Wood,
             shape,
         }
+    }
+
+    #[test]
+    fn finite_bucket_depth_conserves_volume() {
+        let cells = 32usize;
+        let depth = fluid_depth(WATER_POUR_VOLUME, cells);
+        let volume = depth * cells as f32 * SIM_CELL * SIM_CELL;
+        assert!(
+            (volume - WATER_POUR_VOLUME).abs() < 1.0e-5,
+            "volume={volume}"
+        );
+        // The old formula divided by the cell count only and produced a film
+        // ~SIM_CELL² times thinner than the requested volume.
+        assert!(depth > 0.5, "depth={depth}");
     }
 
     #[test]

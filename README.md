@@ -14,9 +14,9 @@ La build **0.7.0-mundo** añade contenido de mundo: **biomas** (llanura, bosque,
 
 La build **0.7.1-agua** corrigió la interacción con el agua natural: la **lava vertida en mar/ríos se solidifica** al instante; el agua de cubeta vertida en el mar/río se **funde** con el agua natural; los contactos agua-lava eliminan los fluidos y partículas locales, dejan **piedra** (obsidiana solo en lava profunda) y generan **vapor**; y el terreno construido dentro del agua seca las columnas anegadas para que la lámina no quede atravesada.
 
-La build **0.7.2-agua** hace la cubeta **finita**: **8 cargas de agua** y **4 de lava**, cada vertido transfiere un volumen acotado (1,2 m³ de agua / 0,9 m³ de lava) en vez de añadir una profundidad fija por celda. La cubeta de agua se **recarga sumergiéndote** en agua natural o en un charco local; la de lava no se recarga. Los charcos/lava locales ahora se **guardan y restauran** con la partida (save v2), y el agua se asienta/nivela como un lago local.
+La build **0.7.2-agua** introdujo la cubeta **finita** (**8 cargas de agua** y **4 de lava**) y el guardado de los charcos locales. La **0.7.3-agua** corrigió el agua invisible: los vertidos finos dejaban suelos `NaN` y la malla no se dibujaba.
 
-La build **0.7.3-agua** corrige el agua invisible de la 0.7.2: un vertido finito puede quedar por debajo de la profundidad mínima de flujo, y esas celdas no calculaban su altura de suelo; la malla acababa con posiciones `NaN` y el charco no se veía. Ahora el suelo se calcula para **cualquier celda con agua > 4 mm** antes de mallar, y los charcos/lava se ven desde el primer vertido.
+La build **0.7.4-agua** arregla la **física y el aspecto** del agua. Cada vertido reparte un volumen real (1,2 m³ de agua / 0,9 m³ de lava) con las unidades correctas; el agua **cae** con un chorro visible, salpica al impactar, **fluye hacia abajo**, llena huecos y **se adapta a la forma del terreno** en vez de quedarse como una lámina flotante. La recarga de la cubeta es **conservativa**: solo se recupera agua de tus propios charcos, extrayendo 1,2 m³ del charco (el nivel baja); el mar/río **no** recarga y la lava no se recarga. Los charcos siguen persistiendo en el save v2.
 
 ![Vista del mundo natural: biomas, río, nieve y ruinas](docs/mundo-dia.png)
 
@@ -45,7 +45,7 @@ La build **0.7.3-agua** corrige el agua invisible de la 0.7.2: un vertido finito
 - **Guardado y carga**: `savegame.aeth` guarda ajustes, semilla, hora, jugador, inventario, piezas, árboles talados/plantados, registro de ediciones del pincel y la máscara de agua. El mundo no se serializa entero: se regenera de forma determinista y se **reproducen las ediciones**.
 - **Pausa y menú de partida**: `Tab`/`Esc` congela el tiempo y abre Ajustes. En la pestaña **JUEGO** están **GUARDAR PARTIDA**, **CARGAR PARTIDA** y **SALIR AL MENU**. Salir al menú guarda automáticamente.
 - **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Bloque**, **Losa**, **Escalera**, **Tejado**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia sección. Usan la materia seleccionada, tienen vista previa y colisión.
-- **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir. **Carga finita**: `8/8`; cada vertido usa 1 carga y un volumen de 1,2 m³; se recarga sumergiéndote en agua (0,7 s por carga). El charco se guarda en la partida.
+- **Cubeta de agua con física**: el agua cae con un chorro visible, salpica, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir. **Carga finita**: `8/8`; cada vertido usa 1 carga y un volumen de 1,2 m³; se recarga **solo en tus propios charcos** (0,7 s por carga) y la recarga **extrae 1,2 m³ del charco**. El mar/río no recarga. El charco se guarda en la partida.
 - **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes. **Carga finita**: `4/4`; cada vertido usa 1 carga y 0,9 m³; no se recarga.
 - **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** (u **obsidiana** si la lava es profunda), se retiran los fluidos y partículas locales, se secan las columnas de agua natural que la piedra atraviesa y se genera **vapor**. 
 - **Lava en el mar/río**: verter lava sobre agua natural **no crea una cubeta flotante**: se solidifica inmediatamente en una plataforma de piedra. La lava que fluye desde la orilla también se solidifica al entrar en una columna mojada, aunque su superficie quede por encima del agua.
@@ -82,7 +82,9 @@ La build **0.7.3-agua** corrige el agua invisible de la 0.7.2: un vertido finito
 
 ![Árboles de malla](docs/arboles.png)
 
-![Agua y lava con física: cubeta finita y charcos visibles](docs/fluidos.png)
+![Agua y lava con física: cubeta finita, chorro de caída y charcos visibles](docs/fluidos.png)
+
+![Agua cayendo por un montículo y adaptándose a la forma del terreno](docs/agua-cascada.png)
 
 ![Lava vertida en el agua natural: se solidifica en piedra](docs/agua-lava.png)
 
@@ -215,15 +217,16 @@ voxel-realms/
 - **Compatibilidad de partidas**: al cargar, el agua del mar/ríos se regenera y solo se sobrescriben las columnas editadas; los árboles se emparejan por posición+semilla en vez de por índice, así que un cambio de generación no corrompe la partida.
 - Las **piezas de caja** se mallan con caras interiores y un **chaflán de ~2 cm** en las 12 aristas y 8 esquinas. El bisel atrapa la luz, separa bloques apilados y evita el aspecto de cubo perfecto; el collider sigue siendo AABB.
 - El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
-- El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
+- El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). La profundidad se mide en metros por celda y el volumen del vertido se divide por el **área real** de la huella (`cells * SIM_CELL²`), no solo por el número de celdas. Se malla como una lámina que sigue el terreno, con desvanecimiento alfa en el borde y paredes laterales que bajan hasta el suelo vecino cuando hay un desnivel.
 - La **lava de cubeta** reutiliza la simulación de fluidos con parámetros de viscosidad: menos iteraciones, menor caudal, mayor profundidad mínima y borde más opaco. Se dibuja con su material procedural incandescente.
 - Los **árboles** son una malla independiente por árbol (cilindros para tronco y ramas, elipsoides para el follaje), con culling por distancia. Al no formar parte del campo de densidad, no se ven como bolas voxelizadas.
 - **Contacto agua-lava**: `resolve_fluid_contacts` detecta pares locales y también lava que ha entrado en una **columna natural mojada** (mar/río). `lava_solidify` crea una esfera de densidad de piedra (u obsidiana si la lava es profunda), registra la edición, retira los fluidos y partículas locales, reconstruye sus mallas y seca las columnas de agua que la piedra atraviesa. Se emite vapor.
 - **Vertido de cubetas en agua natural**: `fluid_surface` coloca el vertido en la **superficie del agua** (no en el fondo). La lava se solidifica al instante; el agua se fusiona con el mar/río. `FluidSim::merge_natural` elimina agua local que queda a/bajo el nivel del mar en una columna mojada, evitando láminas duplicadas.
 - **Lava que fluye desde la orilla**: el chequeo natural usa el **fondo** de la celda, no solo la superficie; si la lava está sobre un cauce por debajo del mar, solidifica aunque su parte superior quede por encima del agua.
-- **Cubeta finita**: `Game.water_charges`/`lava_charges` limitan los vertidos a 8/4. `FluidSim::add_fluid(target, total_volume)` reparte el volumen del vertido entre las celdas del radio en vez de sumar una profundidad fija a cada una. La recarga de agua se hace en `update_bucket_refill` cuando el jugador está en una columna mojada o en un charco local; la lava no se recarga.
+- **Cubeta finita**: `Game.water_charges`/`lava_charges` limitan los vertidos a 8/4. `FluidSim::add_fluid(target, total_volume)` reparte el volumen del vertido entre las celdas del radio en vez de sumar una profundidad fija a cada una. `update_bucket_refill` solo recarga desde un `FluidSim` local con al menos 1,2 m³ y `take_volume` resta ese volumen del charco; la lava no se recarga. El agua natural no se usa como fuente de recarga.
 - **Persistencia de fluidos**: el save v2 guarda cargas, `ox/oz`, profundidad y alturas de suelo de cada `FluidSim`. Al cargar se reconstruyen, se calculan los suelos que falten y se remallan. Los saves v1 siguen cargando con cargas por defecto y sin fluidos locales.
 - **Agua fina visible**: `FluidSim::step` calcula `ensure_floor` para toda celda con agua > 4 mm, aunque su profundidad sea menor que `min_depth` (esas celdas no fluyen, pero deben renderizarse). Sin eso los vértices usaban `NaN` y el charco era invisible; es el bug corregido en 0.7.3.
+- **Física 0.7.4**: el aplanado global solo se aplica si la superficie varía menos de 8 cm; antes promediaba todo el charco y podía dejarlo bajo el terreno o flotando. `flow_drops` detecta desniveles de más de 45 cm, dibuja una cortina vertical y emite gotas; `take_volume` mantiene la conservación al recargar. El chorro del vertido se dibuja con dos cintas cruzadas y gotas, y dura ~1,1 s.
 - Los arboles se pueden talar con un raycast contra tronco/copa y volver a plantar con la herramienta Arbol; cada arbol conserva su propia malla.
 - El mallado del terreno subdivide 2 de cada 3 triángulos por su arista más larga, interpolando posición, normal y color. Eso añade ~66% de polígonos sin cambiar la forma.
 - Madera y Hojas tienen `can_brush = false`: el pincel esférico no las coloca; se usan en piezas rectas o en árboles.
@@ -242,11 +245,11 @@ voxel-realms/
 - **Deshacer** (`Z`): pila LIFO de acciones `Placed`/`Removed`; restaura o retira la última pieza y reconstruye malla, sombras y colisionadores.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
-- La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"`, `AETHERIA_TIME=h`, `AETHERIA_SHAPE=1`, `AETHERIA_FLAT=1`, `AETHERIA_NOSHADOW=1`.
+- La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_WATERPIT=1`, `AETHERIA_WATERFALL=1`, `AETHERIA_BUCKETTEST=1`, `AETHERIA_FLUIDDEBUG=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"`, `AETHERIA_TIME=h`, `AETHERIA_SHAPE=1`, `AETHERIA_FLAT=1`, `AETHERIA_NOSHADOW=1`.
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.7.3-agua`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.7.4-agua`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -261,7 +264,7 @@ actual antes de abrirlo.
 - **Guardado** (`src/save.rs`): formato binario versionado con cabecera `AETH`, ajustes, jugador, inventario, registro de ediciones, piezas, árboles, máscara de agua y tiempo. No se guarda el campo de densidad completo: al cargar se regenera el mundo con la misma semilla y se **reproducen las ediciones** en orden. El archivo se escribe a `.tmp` y se renombra para evitar corrupciones.
 - **Partidas**: ruta por defecto `savegame.aeth`; `AETHERIA_SAVE=ruta` la cambia. `AETHERIA_CONTINUE=1` carga directamente una partida; `AETHERIA_SAVETEST=1` coloca un marcador, edita el terreno, guarda y sale para validar el ciclo completo.
 - **Menú de inicio** y **pausa**: la pantalla de título se dibuja en 2D; `N`/`C`/`Esc` y botones. La pausa reutiliza el panel de ajustes; la pestaña Juego expone guardar/cargar/salir. Salir al menú guarda automáticamente.
-- **Limitación conocida**: los fluidos locales de cubeta (charcos/lava colocados con cubo) no se serializan todavía; las ediciones de piedra/obsidiana y la máscara de agua del mar sí se conservan.
+- **Fluidos locales**: desde el save v2 se serializan cargas, `ox/oz`, profundidad y suelo de cada `FluidSim`; los charcos de agua/lava se restauran al cargar. Las partículas (salpicaduras/vapor) son transitorias y no se guardan.
 
 ## Validación realizada
 
@@ -279,7 +282,7 @@ actual antes de abrirlo.
 - Pincel bloqueado para Madera/Hojas comprobado en la lógica de colocación.
 - Mallado del terreno y árboles con el aumento de polígonos compilado y validado en capturas.
 - Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **natural por defecto**; marca **INVERTIR X/Y** si prefieres invertir ambos ejes.
-- `cargo test --release`: 15 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón, tres de agua, seis de construcción: escalera/cuña, rotación, subida real y raycast contra piso/lado de bloque, y dos de guardado: round-trip binario y rechazo de archivos corruptos).
+- `cargo test --release`: 16 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón, tres de agua, seis de construcción: escalera/cuña, rotación, subida real y raycast contra piso/lado de bloque, una de conversión volumen→profundidad del fluido finito, y dos de guardado: round-trip binario y rechazo de archivos corruptos).
 - **Construcción 0.5**: bisel de cajas comprobado en captura; losa de media altura, escalera de 4 peldaños, cuña de tejado y rampa revisadas; deshacer con `Z` y retirada con clic izquierdo.
 - La escalera se sube de verdad: el test `player_climbs_a_stair_block` simula 120 frames de avance y comprueba que el jugador gana altura sin teletransportarse.
 - **Apilar sobre piezas**: `AETHERIA_STACK=1` coloca un piso, lanza un rayo desde arriba contra su cara superior y apila dos bloques. La captura `docs/apilar.png` lo muestra; el bloque queda apoyado en la cara exacta, sin hundirse.
@@ -292,9 +295,10 @@ actual antes de abrirlo.
 - **Agua 0.7.1**: `AETHERIA_LAVATEST=1` vierte lava en una columna marina y comprueba que aparece una plataforma de piedra, no lava flotante; captura `docs/agua-lava.png`.
 - **Contacto local**: `AETHERIA_MIXTEST=1` vierte agua y lava en el mismo punto; la captura `docs/agua-lava-tierra.png` muestra piedra y vapor sin el brillo cian del obsidiano superficial. Se verificó también con `AETHERIA_NOWATER=1` para descartar que las líneas fueran agua.
 - La lava que fluye desde la orilla, el agua de cubeta vertida en el mar y el terreno construido dentro del agua se probaron con los helpers anteriores; el agua local se fusiona y las columnas secas se actualizan.
-- **Cubeta finita 0.7.2**: inventario con `8/8` de agua y `4/4` de lava; `AETHERIA_BUCKETTEST=1` arranca con `1/8` sumergido y el contador sube con la recarga. Cada vertido guarda un volumen de 1,2 m³ (agua) o 0,9 m³ (lava).
-- **Persistencia de fluidos**: `AETHERIA_SAVETEST=1` vierte una cubeta y guarda; al continuar, `AETHERIA_FLUIDDEBUG=1` imprime `loaded fluids 1 depth_sum 1.20`, y el charco se reconstruye desde el save v2.
-- **Charcos finitos visibles**: `AETHERIA_FLUIDS=1` en el mundo plano muestra un charco de agua y uno de lava de un solo vertido; `AETHERIA_FLUIDDEBUG=1` confirma `depth_sum 1.200` y `0.900`. La captura `docs/fluidos.png` corresponde a esta prueba.
+- **Cubeta finita 0.7.2–0.7.4**: inventario con `8/8` de agua y `4/4` de lava. `AETHERIA_BUCKETTEST=1` vierte una carga a los pies, deja la cubeta en `0/8` y comprueba la recarga conservativa: al cabo de 0,7 s el contador sube a `1/8` y el charco pierde 1,2 m³. El agua natural y la lava no recargan.
+- **Persistencia de fluidos**: `AETHERIA_SAVETEST=1` vierte una cubeta y guarda; al continuar, `AETHERIA_FLUIDDEBUG=1` imprime `loaded fluids 1 volume 1.200 m3`, y el charco se reconstruye desde el save v2.
+- **Charcos finitos visibles**: `AETHERIA_FLUIDS=1` en el mundo plano muestra un charco de agua, uno de lava y el chorro de caída; `AETHERIA_FLUIDDEBUG=1` confirma `volume 1.200 m3` y `0.900 m3`. La captura `docs/fluidos.png` corresponde a esta prueba.
+- **Física 0.7.4**: `AETHERIA_WATERFALL=1` construye un montículo de piedra y vierte 2,4 m³; el agua corre por la ladera y forma un charco alrededor. `AETHERIA_WATERPIT=1` excava una cuenca y vierte en el borde; el agua se derrama y cae dentro. Capturas `docs/fluidos.png` y `docs/agua-cascada.png`.
 - **Bug 0.7.2 corregido**: con vertidos de 1,2 m³ el agua quedaba por debajo de `min_depth`, no se calculaba el suelo y la malla era invisible. Ahora se ve desde el primer vertido.
 - El raycast de construcción se prueba con un rayo vertical al piso (normal +Y) y otro horizontal al lateral de un bloque (normal +X).
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.

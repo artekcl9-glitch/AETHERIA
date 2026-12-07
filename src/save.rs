@@ -234,7 +234,11 @@ impl SaveGame {
         game.fluid_sims.clear();
         if std::env::var("AETHERIA_FLUIDDEBUG").is_ok() {
             let sum: f32 = self.fluids.iter().flat_map(|f| f.depth.iter()).sum();
-            println!("loaded fluids {} depth_sum {:.2}", self.fluids.len(), sum);
+            println!(
+                "loaded fluids {} volume {:.3} m3",
+                self.fluids.len(),
+                sum * crate::SIM_CELL * crate::SIM_CELL
+            );
         }
         for fluid in &self.fluids {
             if fluid.depth.len() != SIM_N * SIM_N

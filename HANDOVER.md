@@ -13,8 +13,8 @@ razonable.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.7.3-agua**.
-- `cargo test --release`: 15 pruebas. Compila sin warnings.
+- Última build visible en pantalla: **BUILD 0.7.4-agua**.
+- `cargo test --release`: 16 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
 
@@ -180,16 +180,22 @@ Ya implementado:
   obsidiano en la superficie).
 - **Cubeta finita 0.7.2**: `water_charges`/`lava_charges` (8/4) limitan los
   vertidos; `FluidSim::add_fluid(target, total_volume)` reparte 1,2 m³ de agua
-  o 0,9 m³ de lava entre las celdas. La cubeta de agua se recarga en
-  `update_bucket_refill` al sumergirse; la lava no. El save v2 guarda cargas y
-  los `FluidSim` (ox/oz/depth/floor); los saves v1 cargan con valores por
-  defecto y sin fluidos locales.
+  o 0,9 m³ de lava entre las celdas. El save v2 guarda cargas y los `FluidSim`
+  (ox/oz/depth/floor); los saves v1 cargan con valores por defecto y sin
+  fluidos locales.
 - **Fix 0.7.3 (agua invisible)**: con 1,2 m³ por vertido la profundidad por
   celda queda por debajo de `min_depth`; el `step` antiguo hacía `continue`
   antes de `ensure_floor`, así que `floor` seguía a `NaN` y los vértices de la
   malla eran `NaN`. Ahora `step` calcula el suelo de toda celda con agua > 4 mm
   y la alineación de carga también lo hace antes de remallar. Los charcos/lava
   se ven desde el primer vertido.
+- **Física 0.7.4**: `add_fluid` dividía el volumen solo por el número de celdas,
+  no por `cells * SIM_CELL²`; el charco era ~16 veces más fino de lo debido.
+  Ahora el volumen es real y el agua llena/visible. El aplanado global solo se
+  activa si la superficie varía < 8 cm; las paredes laterales bajan hasta el
+  suelo vecino y `flow_drops` emite cortinas/gotas en desniveles > 45 cm. La
+  recarga usa `take_volume(1,2 m³)` y solo desde un `FluidSim` local; el mar no
+  recarga. El chorro del vertido son dos cintas cruzadas + gotas (1,1 s).
 
 Lo que aún falta:
 
@@ -321,7 +327,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_SAVE=ruta` cambia el archivo de partida; `AETHERIA_CONTINUE=1` carga al arrancar; `AETHERIA_SAVETEST=1` coloca marcador, edita, guarda y sale; `AETHERIA_STARTMENU_SHOT=ruta.png` captura el menú de inicio.
 - `AETHERIA_RUINS=1` imprime posiciones de ruinas/rocas; `AETHERIA_STATS=1` imprime tierra/alturas/spawn.
 - `AETHERIA_LAVATEST=1` vierte lava en agua natural; `AETHERIA_MIXTEST=1` junta agua y lava; `AETHERIA_NOWATER=1` oculta el agua para aislar artefactos.
-- `AETHERIA_BUCKETTEST=1` arranca con 1/8 y sumerge al jugador para probar la recarga; `AETHERIA_FLUIDDEBUG=1` imprime el número y volumen de fluidos cargados.
+- `AETHERIA_BUCKETTEST=1` vierte una carga a los pies, deja la cubeta a 0/8 y prueba la recarga conservativa desde el charco; `AETHERIA_WATERPIT=1` excava una cuenca y vierte en el borde; `AETHERIA_WATERFALL=1` crea un montículo y vierte agua encima; `AETHERIA_FLUIDDEBUG=1` imprime el volumen cargado en m³.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

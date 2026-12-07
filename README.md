@@ -6,7 +6,9 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 
 El terreno sigue siendo orgánico, pero para **construir casas** hay herramientas de bloque de 1 m, tejado inclinado y paredes/pisos rectos, con madera de tablones y uniones limpias.
 
-La build **0.5.1-construccion** añade geometría y construcción: piezas con **bordes biselados**, **losas** de media altura, **escaleras transitables**, rampas con **colisión escalonada**, colisionadores derivados de cada pieza y **deshacer** con `Z`. Todo ello sobre el pipeline visual de la 0.4: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica.
+La build **0.5.1-construccion** añadió geometría y construcción: piezas con **bordes biselados**, **losas** de media altura, **escaleras transitables**, rampas con **colisión escalonada**, colisionadores derivados de cada pieza y **deshacer** con `Z`. Todo ello sobre el pipeline visual de la 0.4: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica.
+
+La build **0.6.0-juego** añade la capa de juego: **menú de inicio** con Nueva partida / Continuar / Salir, **guardado y carga** en `savegame.aeth`, **pausa** con Tab/Esc y botones de guardar, cargar y salir al menú. El guardado conserva ajustes, jugador, inventario, piezas, árboles, ediciones del terreno y el estado del agua.
 
 ![Vista del mundo natural](docs/mundo-dia.png)
 
@@ -23,7 +25,10 @@ La build **0.5.1-construccion** añade geometría y construcción: piezas con **
 - **Bordes biselados**: cada pieza de caja tiene un chaflán de ~2 cm que separa visualmente los bloques y atrapa la luz. Ya no son cubos perfectos de plástico.
 - **Apunta a lo construido**: el rayo de colocación también comprueba las piezas, no solo el terreno. Puedes poner un bloque **encima de un piso, una pared o otro bloque**; el bloque se apoya en la cara exacta y se apila sin hundirse. Clic izquierdo retira la pieza apuntada.
 - **Colisión real de construcción**: las escaleras y las cuñas generan varios colisionadores AABB escalonados, así que el jugador puede **subir escaleras y rampas** con el step-up existente. Los colisionadores se derivan de las piezas (ya no hay listas paralelas frágiles).
-- **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Bloque**, **Tejado**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia sección. Usan la materia seleccionada, tienen vista previa y colisión.
+- **Menú de inicio**: pantalla de título con **NUEVA PARTIDA**, **CONTINUAR PARTIDA** (si hay guardado) y **SALIR**. Teclas `N`, `C` y `Esc`; el botón de continuar se desactiva si no hay `savegame.aeth`.
+- **Guardado y carga**: `savegame.aeth` guarda ajustes, semilla, hora, jugador, inventario, piezas, árboles talados/plantados, registro de ediciones del pincel y la máscara de agua. El mundo no se serializa entero: se regenera de forma determinista y se **reproducen las ediciones**.
+- **Pausa y menú de partida**: `Tab`/`Esc` congela el tiempo y abre Ajustes. En la pestaña **JUEGO** están **GUARDAR PARTIDA**, **CARGAR PARTIDA** y **SALIR AL MENU**. Salir al menú guarda automáticamente.
+- **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Bloque**, **Losa**, **Escalera**, **Tejado**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia sección. Usan la materia seleccionada, tienen vista previa y colisión.
 - **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
 - **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes.
 - **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** y **obsidiana** (mezcla según profundidad de lava y posición), y los fluidos se retiran de ese punto.
@@ -62,6 +67,12 @@ La build **0.5.1-construccion** añade geometría y construcción: piezas con **
 ![Agua y lava con física](docs/fluidos.png)
 
 ![Rueda de herramientas](docs/rueda.png)
+
+![Menú de inicio: nueva partida o continuar](docs/menu-inicio.png)
+
+![Partida cargada desde savegame.aeth](docs/continuar.png)
+
+![Pausa: tiempo, guardar, cargar y salir al menú](docs/menu-juego.png)
 
 ![Menú de control del mundo](docs/menu-mundo.png)
 
@@ -136,7 +147,10 @@ cargo build --release
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
 | Abrir/cerrar inventario | `E` |
 | Cambiar de espacio | Rueda del ratón |
-| Menú de ajustes | `Tab` o `Esc` |
+| Menú de ajustes / pausa | `Tab` o `Esc` |
+| Guardar rápido | `Ctrl` + `S` |
+| Guardar / cargar / salir al menú | Pausa → pestaña **JUEGO** |
+| Menú de inicio: nueva / continuar / salir | `N` / `C` / `Esc` |
 | Depuración (coordenadas, chunks, objetivo) | `F3` |
 
 Al arrancar, el jugador está en **primera persona**; `F5` activa la tercera persona (con avatar). Todos los items son **infinitos** por ahora. Dentro del menú, arrastra los deslizadores con el ratón. **APLICAR Y REGENERAR** reconstruye el mundo con la nueva semilla/parámetros; **VOLVER A LA SUPERFICIE** reubica al jugador en el spawn.
@@ -200,7 +214,7 @@ voxel-realms/
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.5.1-construccion`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.6.0-juego`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -211,6 +225,11 @@ git pull
 
 No uses un acceso directo a un ejecutable copiado: `run.sh` compila el código
 actual antes de abrirlo.
+
+- **Guardado** (`src/save.rs`): formato binario versionado con cabecera `AETH`, ajustes, jugador, inventario, registro de ediciones, piezas, árboles, máscara de agua y tiempo. No se guarda el campo de densidad completo: al cargar se regenera el mundo con la misma semilla y se **reproducen las ediciones** en orden. El archivo se escribe a `.tmp` y se renombra para evitar corrupciones.
+- **Partidas**: ruta por defecto `savegame.aeth`; `AETHERIA_SAVE=ruta` la cambia. `AETHERIA_CONTINUE=1` carga directamente una partida; `AETHERIA_SAVETEST=1` coloca un marcador, edita el terreno, guarda y sale para validar el ciclo completo.
+- **Menú de inicio** y **pausa**: la pantalla de título se dibuja en 2D; `N`/`C`/`Esc` y botones. La pausa reutiliza el panel de ajustes; la pestaña Juego expone guardar/cargar/salir. Salir al menú guarda automáticamente.
+- **Limitación conocida**: los fluidos locales de cubeta (charcos/lava colocados con cubo) no se serializan todavía; las ediciones de piedra/obsidiana y la máscara de agua del mar sí se conservan.
 
 ## Validación realizada
 
@@ -228,10 +247,13 @@ actual antes de abrirlo.
 - Pincel bloqueado para Madera/Hojas comprobado en la lógica de colocación.
 - Mallado del terreno y árboles con el aumento de polígonos compilado y validado en capturas.
 - Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **natural por defecto**; marca **INVERTIR X/Y** si prefieres invertir ambos ejes.
-- `cargo test --release`: 13 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón, tres de agua y seis de construcción: colisionadores de escalera/cuña, rotación, subida real de una escalera y raycast contra piso/lado de bloque).
+- `cargo test --release`: 15 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón, tres de agua, seis de construcción: escalera/cuña, rotación, subida real y raycast contra piso/lado de bloque, y dos de guardado: round-trip binario y rechazo de archivos corruptos).
 - **Construcción 0.5**: bisel de cajas comprobado en captura; losa de media altura, escalera de 4 peldaños, cuña de tejado y rampa revisadas; deshacer con `Z` y retirada con clic izquierdo.
 - La escalera se sube de verdad: el test `player_climbs_a_stair_block` simula 120 frames de avance y comprueba que el jugador gana altura sin teletransportarse.
 - **Apilar sobre piezas**: `AETHERIA_STACK=1` coloca un piso, lanza un rayo desde arriba contra su cara superior y apila dos bloques. La captura `docs/apilar.png` lo muestra; el bloque queda apoyado en la cara exacta, sin hundirse.
+- **Guardado end-to-end**: con `AETHERIA_SAVETEST=1` se colocan bloques, se excava un hueco, se guarda y se sale. Con `AETHERIA_CONTINUE=1` y el mismo `AETHERIA_SAVE` se regenera el mundo, se reproducen las ediciones y se restauran jugador, inventario y piezas; la captura `docs/continuar.png` lo muestra.
+- **Menú de inicio y pausa**: capturas `docs/menu-inicio.png` y `docs/menu-juego.png`. El botón CONTINUAR solo aparece si existe `savegame.aeth`; GUARDAR/CARGAR/SALIR funcionan desde la pestaña JUEGO.
+- **Guardado atómico**: el archivo se escribe como `.tmp` y se renombra; el test de corrupción rechaza cabeceras y versiones inválidas.
 - El raycast de construcción se prueba con un rayo vertical al piso (normal +Y) y otro horizontal al lateral de un bloque (normal +X).
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
 - Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.

@@ -8,13 +8,13 @@ razonable.
 
 - Motor: **Rust + macroquad 0.4.16**, shaders GLSL 100 incluidos en el binario.
 - Mundo de densidad `256 × 96 × 256`, chunks de 16³, *marching tetrahedra*.
-- ~9.900 líneas. `src/main.rs` concentra **6.306 líneas**: juego, UI, fluidos,
+- ~11.100 líneas. `src/main.rs` concentra **6.874 líneas**: juego, UI, fluidos,
   herramientas, árboles, cámara y render.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.5.1-construccion**.
-- `cargo test --release`: 13 pruebas. Compila sin warnings.
+- Última build visible en pantalla: **BUILD 0.6.0-juego**.
+- `cargo test --release`: 15 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
 
@@ -115,16 +115,36 @@ Lo que aún falta:
 - No hay **integridad estructural** ni piezas que se caigan; no hace falta para
   el estilo actual, pero limita casas muy voladas.
 
-### 3. Jugabilidad
+### 3. Jugabilidad — primera pasada entregada (build 0.6.0-juego)
 
-- **No hay guardado/carga**. Al cerrar se pierde todo.
-- **No hay menú de inicio** ni pantalla de pausa real.
-- **No hay audio** (ni efectos ni música).
-- No hay crafteo, durabilidad, inventario limitado ni economía: todo es `inf`.
-- No hay puertas, ventanas, escaleras, antorchas, cofres ni decoración.
-- No hay **deshacer/rehacer**, simetría, copiar/pegar ni planos.
-- No hay mobs, combate, hambre, clima ni ciclos de juego.
-- No hay tutorial ni reasignación de teclas.
+Ya implementado:
+
+- **Menú de inicio** 2D con NUEVA PARTIDA / CONTINUAR PARTIDA / SALIR,
+  teclas `N`/`C`/`Esc`. CONTINUAR solo aparece si existe `savegame.aeth`.
+- **Guardado/carga binario** (`src/save.rs`, versión 1): ajustes, jugador,
+  inventario, estructuras, árboles (talados/plantados), registro de ediciones
+  y máscara de agua. El mundo se regenera de forma determinista y se reproducen
+  las ediciones; no se guardan los 25 MB del campo de densidad.
+- **Pausa**: `Tab`/`Esc` congela el tiempo y abre ajustes. Pestaña JUEGO con
+  GUARDAR, CARGAR y SALIR AL MENÚ. `Ctrl+S` guarda rápido. Salir al menú guarda.
+- **Deshacer** (`Z`) de construcción.
+- Guardado atómico (`.tmp` + rename), tests de round-trip y corrupción.
+
+Lo que aún falta:
+
+- **Audio**: no hay efectos ni música. macroquad puede cargar WAV/OGG; faltaría
+  generar/meter assets y disparar sonidos en pasos, golpes, colocación, agua.
+- **Crafteo, durabilidad, inventario limitado y economía**: todo sigue siendo
+  `inf`. Es una decisión de diseño pendiente, no un bug.
+- **Puertas, ventanas, antorchas, cofres, vigas y muebles** como objetos
+  jugables (hoy solo hay piezas geométricas).
+- **Rehacer, simetría, copiar/pegar y planos**; solo hay deshacer.
+- **Mobs, combate, hambre, clima y ciclos de juego**.
+- **Tutorial y reasignación de teclas**.
+- **Persistencia de fluidos locales de cubeta**: se guardan las ediciones y el
+  agua del mar, pero los charcos/lava creados con cubo se pierden al cargar.
+- **Guardado de la cámara en tercera persona / vuelo**: sí se guarda; lo que no
+  se guarda es el estado de las simulaciones de fluido.
 
 ### 4. Mundo y contenido
 
@@ -133,11 +153,11 @@ Lo que aún falta:
   conectadas, ruinas, aldeas y estructuras.
 - La simulación de fluidos es **local por cubeta** (rejilla 96×96 alrededor del
   punto); no es un fluido global del mundo.
-- No hay persistencia de ediciones ni de piezas.
+- Persistencia basica implementada (ediciones, piezas, arboles, agua del mar); faltan los fluidos locales de cubeta y el estado de simulaciones.
 
 ### 5. Deuda técnica
 
-- `src/main.rs` es un **monolito** de 6.306 líneas. Cualquier cambio visual
+- `src/main.rs` es un **monolito** de 6.874 líneas. Cualquier cambio visual
   obliga a tocar render, UI y juego a la vez. Primer paso recomendado: separar
   en módulos (`render/`, `game/`, `build/`, `ui/`, `audio/`).
 - El **mallado corre en el hilo principal**; solo la generación inicial usa un
@@ -154,6 +174,13 @@ Lo que aún falta:
   apaga por distancia en el shader.
 - La profundidad del shadow map se empaqueta en RGBA8: funciona, pero es un
   parche de portabilidad; lo ideal sería un depth texture sampler o CSM.
+- `src/save.rs` usa un formato binario propio con versión 1. Si se añaden los
+  fluidos locales o nuevas formas de pieza, hay que **subir la versión y añadir
+  migración**; ahora un archivo con versión distinta se rechaza.
+- El guardado no serializa los `FluidSim` locales: el agua del mar, los charcos
+  unidos al mar y las ediciones sí, pero los cubos de agua/lava se pierden.
+- El menú de inicio y la pausa son UI 2D inmediata; no hay navegación con mando
+  ni foco de teclado más allá de los atajos.
 
 ## Por qué sigue sin ser fotorrealista
 
@@ -232,6 +259,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_BUILD=1` coloca pared, piso y tejado de prueba.
 - `AETHERIA_SHAPE=1` coloca una fila de bloque, losa, escalera, cuña y una escalera transitable.
 - `AETHERIA_STACK=1` coloca un piso y apila dos bloques encima usando el raycast de construcción.
+- `AETHERIA_SAVE=ruta` cambia el archivo de partida; `AETHERIA_CONTINUE=1` carga al arrancar; `AETHERIA_SAVETEST=1` coloca marcador, edita, guarda y sale; `AETHERIA_STARTMENU_SHOT=ruta.png` captura el menú de inicio.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

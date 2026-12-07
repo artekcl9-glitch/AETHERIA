@@ -1,1 +1,6 @@
 /target
+
+# Partidas locales
+savegame.aeth
+*.aeth
+*.aeth.tmp

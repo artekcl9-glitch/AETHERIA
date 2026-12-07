@@ -9,6 +9,7 @@ mod grass;
 mod inventory;
 mod mesher;
 mod player;
+mod save;
 mod ui;
 mod world;
 
@@ -22,6 +23,7 @@ use macroquad::prelude::*;
 
 use inventory::{Inventory, Substance};
 use player::Player;
+use save::{SaveGame, SavedEdit};
 use world::{
     World, WorldParams, CHUNKS_X, CHUNKS_Y, CHUNKS_Z, CHUNK_SIZE, WORLD_X, WORLD_Y,
     WORLD_Z,
@@ -31,7 +33,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.5.1-construccion";
+const GAME_BUILD: &str = "0.6.0-juego";
 
 fn window_conf() -> Conf {
     Conf {
@@ -490,10 +492,16 @@ struct Loading {
     spawn: Vec3,
     label: &'static str,
     started_at: f64,
+    save: Option<SaveGame>,
 }
 
 impl Loading {
-    fn start(params: WorldParams, render_distance: i32, label: &'static str) -> Self {
+    fn start(
+        params: WorldParams,
+        render_distance: i32,
+        label: &'static str,
+        save: Option<SaveGame>,
+    ) -> Self {
         let (tx, rx) = channel();
         std::thread::spawn(move || {
             let world = World::new(params);
@@ -510,6 +518,7 @@ impl Loading {
             spawn: Vec3::ZERO,
             label,
             started_at: get_time(),
+            save,
         }
     }
 
@@ -519,6 +528,31 @@ impl Loading {
                 match rx.try_recv() {
                     Ok(mut world) => {
                         self.spawn = world.find_spawn();
+                        if let Some(save) = &self.save {
+                            for edit in &save.edits {
+                                let (min, max) = world.edit_sphere(
+                                    edit.center,
+                                    edit.radius,
+                                    edit.add,
+                                    Substance::from_id(edit.substance),
+                                );
+                                world.mark_edited(min, max);
+                            }
+                            world.water_mask.copy_from_slice(&save.water_mask);
+                            world.rebuild_water_render();
+                            let generated = world.trees.len();
+                            for tree in save.trees.iter().skip(generated) {
+                                world.trees.push(world::TreeData {
+                                    x: tree.x,
+                                    z: tree.z,
+                                    ground: tree.ground,
+                                    height: tree.height,
+                                    radius: tree.radius,
+                                    seed: tree.seed,
+                                });
+                            }
+                            self.spawn = save.player.pos;
+                        }
                         // Validation helper: carve a deep dry shaft inland to
                         // check that no phantom water appears below sea level.
                         if std::env::var("AETHERIA_SHAFT").is_ok() {
@@ -749,8 +783,15 @@ impl Loading {
         );
     }
 
-    fn into_parts(self) -> (World, HashMap<IVec3, Vec<Mesh>>, Vec3) {
-        (self.world.unwrap(), self.meshes, self.spawn)
+    fn into_parts(
+        mut self,
+    ) -> (
+        World,
+        HashMap<IVec3, Vec<Mesh>>,
+        Vec3,
+        Option<SaveGame>,
+    ) {
+        (self.world.unwrap(), self.meshes, self.spawn, self.save.take())
     }
 }
 
@@ -2355,6 +2396,7 @@ struct Game {
     piece_rotation: i32,
     structures: Vec<Structure>,
     history: Vec<EditAction>,
+    edit_log: Vec<SavedEdit>,
     structure_mesh: Mesh,
     shadow_mesh: Mesh,
     grass_mesh: Mesh,
@@ -2362,6 +2404,9 @@ struct Game {
     fluid_sims: Vec<FluidSim>,
     wheel_open: bool,
     third_person: bool,
+    save_requested: bool,
+    load_requested: bool,
+    exit_requested: bool,
 
     screenshot: Option<String>,
     screenshot_frame: u64,
@@ -2470,6 +2515,7 @@ impl Game {
             piece_rotation: 0,
             structures: Vec::new(),
             history: Vec::new(),
+            edit_log: Vec::new(),
             structure_mesh: Mesh {
                 vertices: Vec::new(),
                 indices: Vec::new(),
@@ -2485,6 +2531,9 @@ impl Game {
             fluid_sims: Vec::new(),
             wheel_open: false,
             third_person: start_third_person,
+            save_requested: false,
+            load_requested: false,
+            exit_requested: false,
             screenshot,
             screenshot_frame,
             force_menu_frame,
@@ -3380,6 +3429,12 @@ impl Game {
                 Substance::Stone
             };
             let (min, max) = self.world.edit_sphere(pos, 0.55, true, substance);
+            self.edit_log.push(SavedEdit {
+                center: pos,
+                radius: 0.55,
+                add: true,
+                substance: substance.id(),
+            });
             self.mark_dirty(min, max);
             for sim in &mut self.fluid_sims {
                 sim.remove_at(pos, 0.85);
@@ -3845,6 +3900,39 @@ impl Game {
             self.build_tool = BuildTool::Block;
             self.notify("Bloques apilados sobre el piso");
         }
+        // Validation helper: place a marker, edit the terrain, save and exit.
+        if std::env::var("AETHERIA_SAVETEST").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let base = p + f * 6.0;
+            let ground = self.world.surface_height(base.x, base.z).round();
+            let mk = |point: Vec3| world::RayHit {
+                point,
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            inventory.select(6);
+            self.build_tool = BuildTool::Block;
+            self.piece_rotation = 0;
+            self.place_piece(&mk(vec3(base.x, ground, base.z)), inventory);
+            self.place_piece(&mk(vec3(base.x, ground + 1.0, base.z)), inventory);
+            // A visible terrain edit exercises the edit-log replay on load.
+            let edit_center = base + vec3(2.0, -0.4, 0.0);
+            let (min, max) =
+                self.world.edit_sphere(edit_center, 1.1, false, Substance::Grass);
+            self.edit_log.push(SavedEdit {
+                center: edit_center,
+                radius: 1.1,
+                add: false,
+                substance: Substance::Grass.id(),
+            });
+            self.mark_dirty(min, max);
+            self.save_requested = true;
+            self.exit_requested = true;
+            self.notify("SAVETEST: guardando y saliendo");
+        }
         // Validation helper: build a small wooden house out of 1 m blocks.
         if std::env::var("AETHERIA_HOUSE").is_ok() && self.frame == 8 {
             // Fixed relative to the world spawn so the camera can be moved
@@ -4201,6 +4289,10 @@ impl Game {
             self.build_tool = BuildTool::Stairs;
             self.notify("Herramienta: Escalera (R orienta)");
         }
+        if is_key_down(KeyCode::LeftControl) && is_key_pressed(KeyCode::S) {
+            self.save_requested = true;
+            self.notify("Guardando partida...");
+        }
         if is_key_pressed(KeyCode::Z) {
             match self.history.pop() {
                 Some(EditAction::Placed) => {
@@ -4342,6 +4434,12 @@ impl Game {
                     .world
                     .dominant_substance(center, radius.min(2.4));
                 let (min, max) = self.world.edit_sphere(center, radius, false, mined);
+                self.edit_log.push(SavedEdit {
+                    center,
+                    radius,
+                    add: false,
+                    substance: mined.id(),
+                });
                 let skirt_changed = self.world.mark_edited(min, max);
                 // Only flood when the new cavity really reaches existing
                 // water through air; a dry hole in the middle of the land
@@ -4406,6 +4504,12 @@ impl Game {
                                 true,
                                 stack.substance,
                             );
+                            self.edit_log.push(SavedEdit {
+                                center,
+                                radius,
+                                add: true,
+                                substance: stack.substance.id(),
+                            });
                             if in_water {
                                 self.spawn_splash(
                                     hit.point + hit.normal * 0.2,
@@ -6178,6 +6282,31 @@ impl Game {
             settings.time_hours = 0.0;
         }
 
+        sy += 44.0;
+        let half = (sw - 8.0) * 0.5;
+        if self.ui.button(
+            Rect::new(left.x + 18.0, sy, half, 30.0),
+            "GUARDAR PARTIDA",
+            true,
+        ) {
+            self.save_requested = true;
+        }
+        if self.ui.button(
+            Rect::new(left.x + 18.0 + half + 8.0, sy, half, 30.0),
+            "CARGAR PARTIDA",
+            false,
+        ) {
+            self.load_requested = true;
+        }
+        sy += 38.0;
+        if self.ui.button(
+            Rect::new(left.x + 18.0, sy, sw, 30.0),
+            "SALIR AL MENU",
+            false,
+        ) {
+            self.exit_requested = true;
+        }
+
         let mut ry = right.y + 80.0;
         let rw = right.w - 36.0;
         self.ui.slider(
@@ -6231,14 +6360,6 @@ impl Game {
             self.player.flying = flying;
             self.player.vel.y = 0.0;
         }
-        ry += 48.0;
-        ui::text_at(
-            "F5 camara  |  G rueda  |  R rotar  |  E inventario",
-            right.x + 18.0,
-            ry,
-            12.0,
-            ui::TEXT_DIM,
-        );
     }
 
     fn finish_frame(&mut self) {
@@ -6265,6 +6386,139 @@ fn random_seed() -> u32 {
 // Entry point
 // ---------------------------------------------------------------------------
 
+enum StartAction {
+    None,
+    NewGame,
+    Continue,
+    Quit,
+}
+
+fn draw_start_menu(
+    ui: &mut ui::UiState,
+    has_save: bool,
+    error: &str,
+) -> StartAction {
+    let sw = screen_width();
+    let sh = screen_height();
+    clear_background(Color::new(0.008, 0.013, 0.020, 1.0));
+
+    for i in 0..14 {
+        let t = i as f32 / 13.0;
+        draw_rectangle(
+            0.0,
+            sh * 0.62 * t,
+            sw,
+            sh * 0.62 / 13.0 + 1.0,
+            Color::new(
+                0.012 + 0.045 * t,
+                0.020 + 0.075 * t,
+                0.040 + 0.120 * t,
+                1.0,
+            ),
+        );
+    }
+    draw_rectangle(
+        0.0,
+        sh * 0.62,
+        sw,
+        sh * 0.38,
+        Color::new(0.010, 0.018, 0.024, 1.0),
+    );
+    draw_circle(sw * 0.74, sh * 0.20, 120.0, Color::new(0.95, 0.78, 0.42, 0.055));
+    draw_circle(sw * 0.74, sh * 0.20, 64.0, Color::new(0.98, 0.86, 0.58, 0.10));
+    draw_circle(sw * 0.74, sh * 0.20, 34.0, Color::new(0.99, 0.92, 0.72, 0.32));
+
+    let title = "AETHERIA";
+    let dims = measure_text(title, None, 82, 1.0);
+    ui::shadow_text(
+        title,
+        (sw - dims.width) * 0.5,
+        sh * 0.27,
+        82.0,
+        Color::new(0.97, 0.92, 0.78, 1.0),
+    );
+    ui::centered_text(
+        "mundos libres  -  excava, construye, explora",
+        sh * 0.27 + 34.0,
+        17.0,
+        Color::new(0.70, 0.76, 0.75, 0.95),
+    );
+
+    let pw = 470.0f32.min(sw - 40.0);
+    let ph = 260.0f32.min(sh - 40.0);
+    let px = (sw - pw) * 0.5;
+    let py = (sh * 0.44).min(sh - ph - 20.0);
+    ui::panel(Rect::new(px, py, pw, ph));
+
+    let bx = px + 38.0;
+    let bw = pw - 76.0;
+    let mut action = StartAction::None;
+
+    if ui.button(Rect::new(bx, py + 30.0, bw, 48.0), "NUEVA PARTIDA", true) {
+        action = StartAction::NewGame;
+    }
+    if has_save {
+        if ui.button(
+            Rect::new(bx, py + 90.0, bw, 48.0),
+            "CONTINUAR PARTIDA",
+            false,
+        ) {
+            action = StartAction::Continue;
+        }
+    } else {
+        draw_rectangle(bx, py + 90.0, bw, 48.0, Color::new(0.075, 0.086, 0.095, 1.0));
+        draw_rectangle_lines(
+            bx,
+            py + 90.0,
+            bw,
+            48.0,
+            1.0,
+            Color::new(0.26, 0.29, 0.29, 0.55),
+        );
+        ui::centered_text(
+            "SIN PARTIDA GUARDADA",
+            py + 90.0 + 29.0,
+            15.0,
+            Color::new(0.40, 0.44, 0.44, 0.95),
+        );
+    }
+    if ui.button(Rect::new(bx, py + 152.0, bw, 44.0), "SALIR", false) {
+        action = StartAction::Quit;
+    }
+    if !error.is_empty() {
+        ui::text_at(
+            error,
+            bx,
+            py + ph - 34.0,
+            13.0,
+            Color::new(0.92, 0.48, 0.38, 0.95),
+        );
+    }
+    ui::centered_text(
+        &format!("BUILD {}", GAME_BUILD),
+        py + ph - 14.0,
+        11.0,
+        Color::new(0.44, 0.49, 0.49, 0.9),
+    );
+    ui::centered_text(
+        "N: nueva   -   C: continuar   -   Esc: salir",
+        sh - 20.0,
+        12.0,
+        Color::new(0.42, 0.48, 0.47, 0.85),
+    );
+
+    if is_key_pressed(KeyCode::N) || is_key_pressed(KeyCode::Enter) {
+        action = StartAction::NewGame;
+    }
+    if is_key_pressed(KeyCode::C) && has_save {
+        action = StartAction::Continue;
+    }
+    if is_key_pressed(KeyCode::Escape) {
+        action = StartAction::Quit;
+    }
+    action
+}
+
 #[macroquad::main(window_conf)]
 async fn main() {
     // Terrain chunks are indexed meshes with tens of thousands of vertices,
@@ -6290,22 +6544,130 @@ async fn main() {
             settings.time_speed = 0.0;
         }
     }
+    let base_settings = settings.clone();
     let mut inventory = Inventory::new();
 
-    let mut loading = Some(Loading::start(
-        settings.world_params(),
-        settings.render_distance,
-        "FORJANDO UN MUNDO CONTINUO",
-    ));
+    // AETHERIA_CONTINUE=1 loads the save automatically (useful for tests and
+    // for launching straight into the last game).
+    let mut pending_save: Option<SaveGame> = None;
+    if std::env::var("AETHERIA_CONTINUE").is_ok() {
+        if let Some(save) = save::read_save(&save::save_path()) {
+            save.settings.apply_to(&mut settings);
+            pending_save = Some(save);
+        }
+    }
+
+    let auto_start = pending_save.is_some()
+        || [
+        "AETHERIA_AUTOSTART",
+        "AETHERIA_SCREENSHOT",
+        "AETHERIA_BUILD",
+        "AETHERIA_HOUSE",
+        "AETHERIA_SHAPE",
+        "AETHERIA_STACK",
+        "AETHERIA_SAVETEST",
+        "AETHERIA_TREETEST",
+        "AETHERIA_FLOOD",
+        "AETHERIA_FLUIDS",
+        "AETHERIA_SHAFT",
+        "AETHERIA_THIRD",
+        "AETHERIA_MENU",
+        "AETHERIA_INV",
+        "AETHERIA_WHEEL",
+        "AETHERIA_STATS",
+        "AETHERIA_CAM",
+    ]
+    .iter()
+    .any(|key| std::env::var(key).is_ok());
+
+    let mut start_menu = !auto_start;
+    let mut start_ui = ui::UiState::new();
+    let mut menu_error = String::new();
+    let label = if pending_save.is_some() {
+        "CARGANDO PARTIDA"
+    } else {
+        "FORJANDO UN MUNDO CONTINUO"
+    };
+    let mut loading: Option<Loading> = if auto_start {
+        Some(Loading::start(
+            settings.world_params(),
+            settings.render_distance,
+            label,
+            pending_save,
+        ))
+    } else {
+        None
+    };
+    let mut start_frames = 0u32;
     let mut game: Option<Game> = None;
 
     loop {
+        if start_menu && loading.is_none() && game.is_none() {
+            start_frames += 1;
+            show_mouse(true);
+            set_cursor_grab(false);
+            let action =
+                draw_start_menu(&mut start_ui, save::save_exists(), &menu_error);
+            if let Ok(path) = std::env::var("AETHERIA_STARTMENU_SHOT") {
+                if start_frames >= 20 {
+                    let img = get_screen_data();
+                    img.export_png(&path);
+                    std::process::exit(0);
+                }
+            }
+            match action {
+                StartAction::NewGame => {
+                    settings = base_settings.clone();
+                    inventory = Inventory::new();
+                    menu_error.clear();
+                    start_menu = false;
+                    loading = Some(Loading::start(
+                        settings.world_params(),
+                        settings.render_distance,
+                        "FORJANDO UN MUNDO CONTINUO",
+                        None,
+                    ));
+                }
+                StartAction::Continue => {
+                    match save::read_save(&save::save_path()) {
+                        Some(save) => {
+                            save.settings.apply_to(&mut settings);
+                            inventory = Inventory::new();
+                            menu_error.clear();
+                            start_menu = false;
+                            loading = Some(Loading::start(
+                                settings.world_params(),
+                                settings.render_distance,
+                                "CARGANDO PARTIDA",
+                                Some(save),
+                            ));
+                        }
+                        None => {
+                            menu_error =
+                                "No se pudo leer la partida guardada".to_string();
+                        }
+                    }
+                }
+                StartAction::Quit => std::process::exit(0),
+                StartAction::None => {}
+            }
+            next_frame().await;
+            continue;
+        }
+
         if let Some(load) = loading.as_mut() {
             let ready = load.update(&texture, 9);
             load.draw();
             if ready {
-                let (world, meshes, spawn) = loading.take().unwrap().into_parts();
-                game = Some(Game::new(world, meshes, spawn, &texture));
+                let (world, meshes, spawn, save) =
+                    loading.take().unwrap().into_parts();
+                let mut g = Game::new(world, meshes, spawn, &texture);
+                if let Some(save) = save.as_ref() {
+                    save.apply_to_game(&mut g, &mut inventory);
+                }
+                game = Some(g);
+                show_mouse(false);
+                set_cursor_grab(true);
             }
             next_frame().await;
             continue;
@@ -6313,7 +6675,49 @@ async fn main() {
 
         if let Some(g) = game.as_mut() {
             let dt = get_frame_time().clamp(0.0, 0.08);
-            let regen = g.frame(dt, &mut settings, &mut inventory, &materials, &texture);
+            let regen =
+                g.frame(dt, &mut settings, &mut inventory, &materials, &texture);
+
+            if g.save_requested {
+                g.save_requested = false;
+                let data = SaveGame::capture(&settings, g, &inventory);
+                match save::write_save(&save::save_path(), &data) {
+                    Ok(()) => g.notify("Partida guardada"),
+                    Err(err) => g.notify(format!("No se pudo guardar: {err}")),
+                }
+            }
+
+            if g.load_requested {
+                g.load_requested = false;
+                match save::read_save(&save::save_path()) {
+                    Some(save) => {
+                        save.settings.apply_to(&mut settings);
+                        inventory = Inventory::new();
+                        loading = Some(Loading::start(
+                            settings.world_params(),
+                            settings.render_distance,
+                            "CARGANDO PARTIDA",
+                            Some(save),
+                        ));
+                        game = None;
+                        continue;
+                    }
+                    None => g.notify("No se pudo cargar la partida"),
+                }
+            }
+
+            if g.exit_requested {
+                g.exit_requested = false;
+                let data = SaveGame::capture(&settings, g, &inventory);
+                let _ = save::write_save(&save::save_path(), &data);
+                game = None;
+                start_menu = true;
+                start_ui = ui::UiState::new();
+                show_mouse(true);
+                set_cursor_grab(false);
+                continue;
+            }
+
             if regen {
                 show_mouse(false);
                 set_cursor_grab(true);
@@ -6321,6 +6725,7 @@ async fn main() {
                     settings.world_params(),
                     settings.render_distance,
                     "REGENERANDO EL MUNDO",
+                    None,
                 ));
                 game = None;
             }

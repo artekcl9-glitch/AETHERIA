@@ -33,7 +33,14 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.7.1-agua";
+const GAME_BUILD: &str = "0.7.2-agua";
+
+// Finite bucket charges. The world sea stays as landscape water, but the
+// player bucket is a finite tool that refills by standing in water.
+const WATER_MAX_CHARGES: u8 = 8;
+const LAVA_MAX_CHARGES: u8 = 4;
+const WATER_POUR_VOLUME: f32 = 1.2;
+const LAVA_POUR_VOLUME: f32 = 0.9;
 
 fn window_conf() -> Conf {
     Conf {
@@ -991,7 +998,11 @@ impl FluidSim {
             },
             dirty: true,
         };
-        sim.add_fluid(target);
+        let volume = match kind {
+            FluidKind::Water => WATER_POUR_VOLUME,
+            FluidKind::Lava => LAVA_POUR_VOLUME,
+        };
+        sim.add_fluid(target, volume);
         sim
     }
 
@@ -1090,11 +1101,29 @@ impl FluidSim {
         self.dirty = true;
     }
 
-    fn add_fluid(&mut self, target: Vec3) {
-        let (r, volume) = match self.kind {
-            FluidKind::Water => (1.45f32, 0.55f32),
-            FluidKind::Lava => (1.10f32, 0.90f32),
+    fn add_fluid(&mut self, target: Vec3, total_volume: f32) {
+        let r = match self.kind {
+            FluidKind::Water => 1.45f32,
+            FluidKind::Lava => 1.10f32,
         };
+        // Distribute a finite bucket volume over the pour footprint instead of
+        // adding the same depth to every cell (which created an effectively
+        // infinite source).
+        let mut cells = 0usize;
+        for z in 0..SIM_N {
+            for x in 0..SIM_N {
+                let cx = self.ox + (x as f32 + 0.5) * SIM_CELL;
+                let cz = self.oz + (z as f32 + 0.5) * SIM_CELL;
+                let d2 = (cx - target.x).powi(2) + (cz - target.z).powi(2);
+                if d2 <= r * r {
+                    cells += 1;
+                }
+            }
+        }
+        if cells == 0 {
+            return;
+        }
+        let per_cell = total_volume / cells as f32;
         for z in 0..SIM_N {
             for x in 0..SIM_N {
                 let cx = self.ox + (x as f32 + 0.5) * SIM_CELL;
@@ -1102,7 +1131,7 @@ impl FluidSim {
                 let d2 = (cx - target.x).powi(2) + (cz - target.z).powi(2);
                 if d2 <= r * r {
                     let i = z * SIM_N + x;
-                    self.depth[i] += volume;
+                    self.depth[i] += per_cell;
                     self.active[i] = true;
                 }
             }
@@ -2448,6 +2477,9 @@ struct Game {
     fluid_sims: Vec<FluidSim>,
     wheel_open: bool,
     third_person: bool,
+    water_charges: u8,
+    lava_charges: u8,
+    bucket_refill_timer: f32,
     save_requested: bool,
     load_requested: bool,
     exit_requested: bool,
@@ -2575,6 +2607,9 @@ impl Game {
             fluid_sims: Vec::new(),
             wheel_open: false,
             third_person: start_third_person,
+            water_charges: WATER_MAX_CHARGES,
+            lava_charges: LAVA_MAX_CHARGES,
+            bucket_refill_timer: 0.0,
             save_requested: false,
             load_requested: false,
             exit_requested: false,
@@ -3459,9 +3494,21 @@ impl Game {
         let sea = self.world.params.sea_level;
         let wet = self.world.is_wet_column(center.x, center.z);
 
+        if kind == FluidKind::Water && self.water_charges == 0 {
+            self.notify("Cubeta de agua vacia: sumergete en agua para recargarla");
+            self.place_cooldown = 0.35;
+            return;
+        }
+        if kind == FluidKind::Lava && self.lava_charges == 0 {
+            self.notify("No queda lava en la cubeta");
+            self.place_cooldown = 0.35;
+            return;
+        }
+
         // Lava poured into the sea/river solidifies on contact instead of
         // creating a local sim below the water surface.
         if kind == FluidKind::Lava && wet && center.y <= sea + 0.08 {
+            self.lava_charges = self.lava_charges.saturating_sub(1);
             let changed =
                 self.lava_solidify(vec3(center.x, sea - 0.05, center.z), 0.80, false);
             if changed {
@@ -3490,10 +3537,22 @@ impl Game {
             .iter_mut()
             .find(|sim| sim.kind == kind && sim.contains(center))
         {
-            sim.add_fluid(center);
+            let volume = match kind {
+                FluidKind::Water => WATER_POUR_VOLUME,
+                FluidKind::Lava => LAVA_POUR_VOLUME,
+            };
+            sim.add_fluid(center, volume);
         } else {
             self.fluid_sims
                 .push(FluidSim::new(center, &self.texture, kind));
+        }
+        match kind {
+            FluidKind::Water => {
+                self.water_charges = self.water_charges.saturating_sub(1);
+            }
+            FluidKind::Lava => {
+                self.lava_charges = self.lava_charges.saturating_sub(1);
+            }
         }
         if kind == FluidKind::Water {
             self.spawn_splash(
@@ -3520,6 +3579,35 @@ impl Game {
             {
                 sim.rebuild_mesh(&texture);
                 sim.dirty = false;
+            }
+        }
+    }
+
+    fn update_bucket_refill(&mut self, dt: f32) {
+        if self.water_charges >= WATER_MAX_CHARGES {
+            self.bucket_refill_timer = 0.0;
+            return;
+        }
+        let eye = self.player.eye();
+        let sea = self.world.params.sea_level;
+        let in_natural = self.world.is_wet_column(eye.x, eye.z)
+            && self.player.pos.y < sea + 0.10;
+        let in_local = self.fluid_sims.iter().any(|sim| {
+            sim.kind == FluidKind::Water
+                && sim
+                    .surface_at_world(eye.x, eye.z)
+                    .map_or(false, |s| self.player.pos.y < s + 0.10)
+        });
+        if !in_natural && !in_local {
+            self.bucket_refill_timer = 0.0;
+            return;
+        }
+        self.bucket_refill_timer += dt;
+        if self.bucket_refill_timer >= 0.7 {
+            self.bucket_refill_timer = 0.0;
+            self.water_charges = (self.water_charges + 1).min(WATER_MAX_CHARGES);
+            if self.water_charges == WATER_MAX_CHARGES {
+                self.notify("Cubeta de agua llena");
             }
         }
     }
@@ -4137,6 +4225,12 @@ impl Game {
                 substance: Substance::Grass.id(),
             });
             self.mark_dirty(min, max);
+            // A finite bucket pool also exercises fluid persistence.
+            self.water_charges = 8;
+            self.place_fluid(
+                &mk(vec3(base.x - f.x * 2.0 + 1.5, ground, base.z - f.z * 2.0)),
+                FluidKind::Water,
+            );
             self.save_requested = true;
             self.exit_requested = true;
             self.notify("SAVETEST: guardando y saliendo");
@@ -4236,6 +4330,7 @@ impl Game {
             let f = vec3(yaw.sin(), 0.0, -yaw.cos());
             let base = p + f * 9.0;
             let ground = self.world.surface_height(base.x, base.z);
+            self.water_charges = 64;
             for dz in -3i32..=3 {
                 for dx in -3i32..=3 {
                     let hit = world::RayHit {
@@ -4282,6 +4377,29 @@ impl Game {
                 };
                 self.place_fluid(&hit, FluidKind::Lava);
                 self.notify("Lava vertida en el agua natural");
+            }
+        }
+        // Validation helper: finite bucket starts at 1/8 and refills in water.
+        if std::env::var("AETHERIA_BUCKETTEST").is_ok() && self.frame == 8 {
+            self.water_charges = 1;
+            let p = self.player.pos;
+            let sea = self.world.params.sea_level;
+            let mut found = None;
+            'find: for r in 2..40 {
+                for i in 0..72 {
+                    let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                    let x = p.x + a.cos() * r as f32;
+                    let z = p.z + a.sin() * r as f32;
+                    if self.world.is_wet_column(x, z) {
+                        found = Some((x, z));
+                        break 'find;
+                    }
+                }
+            }
+            if let Some((x, z)) = found {
+                self.player.pos = vec3(x, sea - 0.35, z);
+                self.player.flying = false;
+                self.notify("Cubeta 1/8; sumergida para recargar");
             }
         }
         // Validation helper: plant a tree in front and check the pick ray.
@@ -4442,6 +4560,7 @@ impl Game {
         self.update_water_fx(dt);
         self.update_fluid_sims(dt);
         self.resolve_fluid_contacts();
+        self.update_bucket_refill(dt);
 
         self.draw_scene(settings, materials);
         self.draw_hud(settings, inventory);
@@ -5532,9 +5651,13 @@ impl Game {
                 selected.substance.name(),
                 self.piece_rotation * 90
             ),
-            BuildTool::Water | BuildTool::Lava => format!(
-                "Modo {}   |   clic derecho para verter   |   G rueda",
-                self.build_tool.label()
+            BuildTool::Water => format!(
+                "Modo Cubeta de agua {}/{}   |   clic derecho   |   recarga sumergiendote",
+                self.water_charges, WATER_MAX_CHARGES
+            ),
+            BuildTool::Lava => format!(
+                "Modo Cubeta de lava {}/{}   |   clic derecho   |   lava finita",
+                self.lava_charges, LAVA_MAX_CHARGES
             ),
             BuildTool::Tree => {
                 "Modo Arbol   |   clic derecho para plantar   |   G rueda".to_owned()
@@ -5865,6 +5988,24 @@ impl Game {
                 15.0,
                 Color::new(0.94, 0.92, 0.84, 0.98),
             );
+            let bucket = match *tool {
+                BuildTool::Water => Some((self.water_charges, WATER_MAX_CHARGES)),
+                BuildTool::Lava => Some((self.lava_charges, LAVA_MAX_CHARGES)),
+                _ => None,
+            };
+            if let Some((charges, max)) = bucket {
+                ui::right_text(
+                    &format!("{charges}/{max}"),
+                    rect.x + rect.w - 8.0,
+                    ty + 12.0,
+                    11.0,
+                    if charges == 0 {
+                        Color::new(0.92, 0.42, 0.34, 0.95)
+                    } else {
+                        Color::new(0.86, 0.78, 0.52, 0.95)
+                    },
+                );
+            }
             let cx = rect.x + rect.w * 0.5;
             match *tool {
                 BuildTool::Sphere => {
@@ -6007,7 +6148,8 @@ impl Game {
                 BuildTool::Stairs => "R: orientar la escalera",
                 BuildTool::Roof => "R: orientar la pendiente",
                 BuildTool::Wall | BuildTool::Floor => "R: girar 90 grados",
-                BuildTool::Water | BuildTool::Lava => "clic derecho: verter",
+                BuildTool::Water => "finita; recarga en agua",
+                BuildTool::Lava => "finita; no se recarga",
                 BuildTool::Tree => "clic derecho: plantar",
             };
             let hd = measure_text(hint, None, 11, 1.0);
@@ -6030,7 +6172,7 @@ impl Game {
         }
 
         ui::text_at(
-            "Las piezas usan la materia elegida; todos los items son infinitos por ahora.",
+            "Las materias son infinitas por ahora; las cubetas de agua/lava tienen carga finita.",
             px + 40.0,
             py + panel_h - 36.0,
             13.0,
@@ -6831,6 +6973,7 @@ async fn main() {
         "AETHERIA_FLUIDS",
         "AETHERIA_LAVATEST",
         "AETHERIA_MIXTEST",
+        "AETHERIA_BUCKETTEST",
         "AETHERIA_SHAFT",
         "AETHERIA_THIRD",
         "AETHERIA_MENU",

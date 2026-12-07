@@ -11,10 +11,10 @@ use macroquad::prelude::*;
 
 use crate::inventory::{Inventory, Substance, INV_SLOTS};
 use crate::world::{WORLD_X, WORLD_Z};
-use super::{Game, PieceShape, Settings, Structure};
+use super::{FluidKind, FluidSim, Game, PieceShape, Settings, Structure, SIM_N};
 
 const MAGIC: &[u8; 4] = b"AETH";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 pub fn save_path() -> String {
     std::env::var("AETHERIA_SAVE").unwrap_or_else(|_| "savegame.aeth".to_string())
@@ -124,6 +124,15 @@ pub struct SavedTree {
 }
 
 #[derive(Clone)]
+pub struct SavedFluid {
+    pub kind: u8,
+    pub ox: f32,
+    pub oz: f32,
+    pub depth: Vec<f32>,
+    pub floor: Vec<f32>,
+}
+
+#[derive(Clone)]
 pub struct SaveGame {
     pub settings: SavedSettings,
     pub player: SavedPlayer,
@@ -135,6 +144,9 @@ pub struct SaveGame {
     pub infinite: bool,
     pub water_mask: Vec<bool>,
     pub elapsed: f32,
+    pub water_charges: u8,
+    pub lava_charges: u8,
+    pub fluids: Vec<SavedFluid>,
 }
 
 impl SaveGame {
@@ -175,6 +187,22 @@ impl SaveGame {
             infinite: inventory.infinite,
             water_mask: game.world.water_mask.clone(),
             elapsed: game.elapsed,
+            water_charges: game.water_charges,
+            lava_charges: game.lava_charges,
+            fluids: game
+                .fluid_sims
+                .iter()
+                .map(|sim| SavedFluid {
+                    kind: match sim.kind {
+                        FluidKind::Water => 0,
+                        FluidKind::Lava => 1,
+                    },
+                    ox: sim.ox,
+                    oz: sim.oz,
+                    depth: sim.depth.clone(),
+                    floor: sim.floor.clone(),
+                })
+                .collect(),
         }
     }
 
@@ -198,6 +226,44 @@ impl SaveGame {
         game.third_person = self.player.third_person;
         game.elapsed = self.elapsed;
         game.edit_log = self.edits.clone();
+        game.water_charges = self.water_charges;
+        game.lava_charges = self.lava_charges;
+
+        // Restore finite bucket water/lava pools. The floor may contain NaN
+        // sentinels; f32 bit-preserving encoding keeps them intact.
+        game.fluid_sims.clear();
+        if std::env::var("AETHERIA_FLUIDDEBUG").is_ok() {
+            let sum: f32 = self.fluids.iter().flat_map(|f| f.depth.iter()).sum();
+            println!("loaded fluids {} depth_sum {:.2}", self.fluids.len(), sum);
+        }
+        for fluid in &self.fluids {
+            if fluid.depth.len() != SIM_N * SIM_N
+                || fluid.floor.len() != SIM_N * SIM_N
+            {
+                continue;
+            }
+            let mut sim = FluidSim {
+                kind: if fluid.kind == 0 {
+                    FluidKind::Water
+                } else {
+                    FluidKind::Lava
+                },
+                ox: fluid.ox,
+                oz: fluid.oz,
+                depth: fluid.depth.clone(),
+                floor: fluid.floor.clone(),
+                active: fluid.depth.iter().map(|d| *d > 0.004).collect(),
+                mesh: Mesh {
+                    vertices: Vec::new(),
+                    indices: Vec::new(),
+                    texture: Some(game.texture.clone()),
+                },
+                dirty: true,
+            };
+            sim.rebuild_mesh(&game.texture);
+            sim.dirty = false;
+            game.fluid_sims.push(sim);
+        }
 
         for (i, slot) in inventory.slots.iter_mut().enumerate() {
             if let Some((id, count)) = self.inventory.get(i) {
@@ -358,6 +424,23 @@ fn encode(save: &SaveGame) -> Vec<u8> {
     }
 
     w_f32(&mut b, save.elapsed);
+    // Version 2: finite bucket charges and local fluid pools.
+    w_u8(&mut b, save.water_charges);
+    w_u8(&mut b, save.lava_charges);
+    w_u32(&mut b, save.fluids.len() as u32);
+    for fluid in &save.fluids {
+        w_u8(&mut b, fluid.kind);
+        w_f32(&mut b, fluid.ox);
+        w_f32(&mut b, fluid.oz);
+        w_u32(&mut b, fluid.depth.len() as u32);
+        for &d in &fluid.depth {
+            w_f32(&mut b, d);
+        }
+        w_u32(&mut b, fluid.floor.len() as u32);
+        for &f in &fluid.floor {
+            w_f32(&mut b, f);
+        }
+    }
     b
 }
 
@@ -366,7 +449,8 @@ fn decode(data: &[u8]) -> Option<SaveGame> {
     if r.take(4)? != MAGIC {
         return None;
     }
-    if r.u32()? != VERSION {
+    let version = r.u32()?;
+    if version != 1 && version != 2 {
         return None;
     }
 
@@ -482,6 +566,51 @@ fn decode(data: &[u8]) -> Option<SaveGame> {
 
     let elapsed = r.f32()?;
 
+    let (water_charges, lava_charges, fluids) = if version >= 2 {
+        let water_charges = r.u8()?;
+        let lava_charges = r.u8()?;
+        let count = r.u32()? as usize;
+        if count > 64 {
+            return None;
+        }
+        let mut fluids = Vec::with_capacity(count);
+        for _ in 0..count {
+            let kind = r.u8()?;
+            let ox = r.f32()?;
+            let oz = r.f32()?;
+            let depth_len = r.u32()? as usize;
+            if depth_len != SIM_N * SIM_N {
+                return None;
+            }
+            let mut depth = Vec::with_capacity(depth_len);
+            for _ in 0..depth_len {
+                depth.push(r.f32()?);
+            }
+            let floor_len = r.u32()? as usize;
+            if floor_len != SIM_N * SIM_N {
+                return None;
+            }
+            let mut floor = Vec::with_capacity(floor_len);
+            for _ in 0..floor_len {
+                floor.push(r.f32()?);
+            }
+            fluids.push(SavedFluid {
+                kind,
+                ox,
+                oz,
+                depth,
+                floor,
+            });
+        }
+        (water_charges, lava_charges, fluids)
+    } else {
+        (
+            super::WATER_MAX_CHARGES,
+            super::LAVA_MAX_CHARGES,
+            Vec::new(),
+        )
+    };
+
     Some(SaveGame {
         settings,
         player,
@@ -493,6 +622,9 @@ fn decode(data: &[u8]) -> Option<SaveGame> {
         infinite,
         water_mask,
         elapsed,
+        water_charges,
+        lava_charges,
+        fluids,
     })
 }
 
@@ -554,6 +686,19 @@ mod tests {
             infinite: true,
             water_mask: vec![false; WORLD_X * WORLD_Z],
             elapsed: 12.5,
+            water_charges: 5,
+            lava_charges: 2,
+            fluids: vec![SavedFluid {
+                kind: 0,
+                ox: 10.0,
+                oz: 20.0,
+                depth: {
+                    let mut d = vec![0.0; SIM_N * SIM_N];
+                    d[100] = 0.5;
+                    d
+                },
+                floor: vec![f32::NAN; SIM_N * SIM_N],
+            }],
         }
     }
 
@@ -572,6 +717,11 @@ mod tests {
         assert_eq!(loaded.settings.seed, save.settings.seed);
         assert!(loaded.settings.shadows);
         assert_eq!(loaded.water_mask.len(), WORLD_X * WORLD_Z);
+        assert_eq!(loaded.water_charges, 5);
+        assert_eq!(loaded.lava_charges, 2);
+        assert_eq!(loaded.fluids.len(), 1);
+        assert!((loaded.fluids[0].depth[100] - 0.5).abs() < 1e-6);
+        assert!(loaded.fluids[0].floor[0].is_nan());
         let _ = std::fs::remove_file(&path);
     }
 

@@ -13,7 +13,7 @@ razonable.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.7.1-agua**.
+- Última build visible en pantalla: **BUILD 0.7.2-agua**.
 - `cargo test --release`: 15 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
@@ -141,17 +141,15 @@ Lo que aún falta:
 
 - **Audio**: no hay efectos ni música. macroquad puede cargar WAV/OGG; faltaría
   generar/meter assets y disparar sonidos en pasos, golpes, colocación, agua.
-- **Crafteo, durabilidad, inventario limitado y economía**: todo sigue siendo
-  `inf`. Es una decisión de diseño pendiente, no un bug.
+- **Crafteo, durabilidad e inventario limitado**: las materias siguen siendo
+  `inf`; las cubetas ya tienen carga finita. Falta el resto de la economía.
 - **Puertas, ventanas, antorchas, cofres, vigas y muebles** como objetos
   jugables (hoy solo hay piezas geométricas).
 - **Rehacer, simetría, copiar/pegar y planos**; solo hay deshacer.
 - **Mobs, combate, hambre, clima y ciclos de juego**.
 - **Tutorial y reasignación de teclas**.
-- **Persistencia de fluidos locales de cubeta**: se guardan las ediciones y el
-  agua del mar, pero los charcos/lava creados con cubo se pierden al cargar.
-- **Guardado de la cámara en tercera persona / vuelo**: sí se guarda; lo que no
-  se guarda es el estado de las simulaciones de fluido.
+- **Estado transitorio de partículas**: los fluidos locales se guardan desde
+  v2, pero las salpicaduras/vapor partículas no; al cargar se regeneran.
 
 ### 4. Mundo y contenido — primera pasada entregada (build 0.7.0-mundo)
 
@@ -180,6 +178,12 @@ Ya implementado:
   emite vapor y seca las columnas que la piedra atraviesa. Piedra en contactos
   someros, obsidiana solo si la lava es profunda (evita el brillo cian del
   obsidiano en la superficie).
+- **Cubeta finita 0.7.2**: `water_charges`/`lava_charges` (8/4) limitan los
+  vertidos; `FluidSim::add_fluid(target, total_volume)` reparte 1,2 m³ de agua
+  o 0,9 m³ de lava entre las celdas. La cubeta de agua se recarga en
+  `update_bucket_refill` al sumergirse; la lava no. El save v2 guarda cargas y
+  los `FluidSim` (ox/oz/depth/floor); los saves v1 cargan con valores por
+  defecto y sin fluidos locales.
 
 Lo que aún falta:
 
@@ -216,11 +220,11 @@ Lo que aún falta:
   apaga por distancia en el shader.
 - La profundidad del shadow map se empaqueta en RGBA8: funciona, pero es un
   parche de portabilidad; lo ideal sería un depth texture sampler o CSM.
-- `src/save.rs` usa un formato binario propio con versión 1. Si se añaden los
-  fluidos locales o nuevas formas de pieza, hay que **subir la versión y añadir
-  migración**; ahora un archivo con versión distinta se rechaza.
-- El guardado no serializa los `FluidSim` locales: el agua del mar, los charcos
-  unidos al mar y las ediciones sí, pero los cubos de agua/lava se pierden.
+- `src/save.rs` usa un formato binario propio con **versión 2** (cargas finitas
+  y `FluidSim` locales). Acepta v1 con valores por defecto y sin fluidos. Si se
+  añaden nuevos campos, hay que subir a v3 y mantener la lectura de v2.
+- Los `FluidSim` se guardan con `ox/oz/depth/floor`; las alturas de suelo
+  pueden ser NaN y se conservan por bits. Es un bloque de ~73 KB por sim.
 - El menú de inicio y la pausa son UI 2D inmediata; no hay navegación con mando
   ni foco de teclado más allá de los atajos.
 - La generación 0.7 es más cara: biomas (65k columnas), ruido de ríos, vetas
@@ -311,6 +315,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_SAVE=ruta` cambia el archivo de partida; `AETHERIA_CONTINUE=1` carga al arrancar; `AETHERIA_SAVETEST=1` coloca marcador, edita, guarda y sale; `AETHERIA_STARTMENU_SHOT=ruta.png` captura el menú de inicio.
 - `AETHERIA_RUINS=1` imprime posiciones de ruinas/rocas; `AETHERIA_STATS=1` imprime tierra/alturas/spawn.
 - `AETHERIA_LAVATEST=1` vierte lava en agua natural; `AETHERIA_MIXTEST=1` junta agua y lava; `AETHERIA_NOWATER=1` oculta el agua para aislar artefactos.
+- `AETHERIA_BUCKETTEST=1` arranca con 1/8 y sumerge al jugador para probar la recarga; `AETHERIA_FLUIDDEBUG=1` imprime el número y volumen de fluidos cargados.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

@@ -8,12 +8,13 @@ razonable.
 
 - Motor: **Rust + macroquad 0.4.16**, shaders GLSL 100 incluidos en el binario.
 - Mundo de densidad `256 × 96 × 256`, chunks de 16³, *marching tetrahedra*.
-- ~11.500 líneas. `src/main.rs` concentra **6.889 líneas**: juego, UI, fluidos,
+- ~12.500 líneas. `src/main.rs` concentra **7.786 líneas**: juego, UI, fluidos,
   herramientas, árboles, cámara y render.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
-  `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.7.4-agua**.
+  `vignette.vert/.frag`, `post.vert`, `bloom_bright.frag`,
+  `bloom_blur.frag`, `composite.frag`.
+- Última build visible en pantalla: **BUILD 0.8.0-visual**.
 - `cargo test --release`: 16 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
@@ -69,18 +70,17 @@ Lo que aún falta para un salto grande:
   un material PBR. Sin normales el detalle sigue siendo plano.
 - **SSAO o AO de pantalla**: el AO actual es de baja frecuencia y no cubre
   objetos ni contacto fino.
-- **Postproceso real**: bloom, gradación de color, AA temporal, profundidad de
-  campo. Solo hay viñeta.
+- **Postproceso**: ya hay bloom, FXAA y gradación; faltan AA temporal, DOF,
+  motion blur y oclusión de pantalla (SSAO).
 - **Sombras mejores**: el mapa actual es blocky y de cobertura fija (144 m).
   Faltan cascadas (CSM), estabilidad al mover la cámara y filtrado más suave.
-- **Texturas con mipmaps**: no se generan; por eso el detalle se apaga a
-  distancia en vez de usar mipmaps.
-- **Agua creíble**: sigue siendo un plano translúcido con olas procedurales.
-  Faltan refracción/reflexión de la escena, profundidad por color, espuma en
-  bordes, cáusticas y transparencia ordenada.
-- **Vegetación**: hojas opacas de baja poligonización, sin alpha cutout, sin
-  instancing, sin sombras de hojas. La hierba es un parche local, no un sistema
-  global.
+- **Texturas**: el atlas ya empaqueta un mip prefiltrada; faltaría un mipmap
+  completo por niveles y compresión.
+- **Agua creíble**: ya tiene refracción screen-space, olas, espuma y
+  transparencia. Faltan reflexión real, profundidad por color, cáusticas y
+  ordenación estricta de transparencias.
+- **Vegetación**: ya hay cards con alpha cutout y sombras recortadas; falta
+  instancing real y un sistema de hierba global.
 - **LOD y culling**: solo se descartan chunks por distancia; no hay LOD ni
   oclusión. El shadow map duplica los draw calls del terreno.
 
@@ -180,7 +180,7 @@ Ya implementado:
   obsidiano en la superficie).
 - **Cubeta finita 0.7.2**: `water_charges`/`lava_charges` (8/4) limitan los
   vertidos; `FluidSim::add_fluid(target, total_volume)` reparte 1,2 m³ de agua
-  o 0,9 m³ de lava entre las celdas. El save v2 guarda cargas y los `FluidSim`
+  o 0,9 m³ de lava entre las celdas. El save v3 guarda cargas, el toggle de bloom y los `FluidSim`
   (ox/oz/depth/floor); los saves v1 cargan con valores por defecto y sin
   fluidos locales.
 - **Fix 0.7.3 (agua invisible)**: con 1,2 m³ por vertido la profundidad por
@@ -196,6 +196,16 @@ Ya implementado:
   suelo vecino y `flow_drops` emite cortinas/gotas en desniveles > 45 cm. La
   recarga usa `take_volume(1,2 m³)` y solo desde un `FluidSim` local; el mar no
   recarga. El chorro del vertido son dos cintas cruzadas + gotas (1,1 s).
+- **Visual 0.8.0**: hierba y copas de árbol son cards con alpha cutout (tiles
+  12/13 del atlas); `grass.rs` codifica la altura de la card en `normal.w` para
+  el viento y `foliage` es un material double-sided. El atlas empaqueta color +
+  mip en 1024×512 y `terrain.frag` deriva normales del relieve por diferencias
+  finitas, con fade por distancia. La escena 3D va a `scene_target`; luego
+  bright pass + blur separable a 1/4 + FXAA/grading en `composite.frag`.
+  `settings.bloom` controla el postproceso y se guarda en el save v3. El shadow
+  pass hace alpha test para que las sombras de hojas tengan huecos. Antes del
+  agua se copia la escena opaca a `refract_target`; `water.frag` la muestrea
+  con un offset por normal para refractar sin feedback.
 
 Lo que aún falta:
 
@@ -228,11 +238,12 @@ Lo que aún falta:
 - El **shadow map duplica los draw calls** del terreno y la hierba se
   reconstruye en CPU; en software (llvmpipe) eso baja a ~10–16 FPS. En GPU es
   mucho más barato, y ambos se pueden apagar en Gráficos.
-- El atlas se genera en CPU al arrancar y **no tiene mipmaps**; el detalle se
-  apaga por distancia en el shader.
+- El atlas se genera en CPU al arrancar y empaqueta color + mip; el detalle se
+  apaga por distancia en el shader. El bloom añade tres render targets y
+  reduce los FPS en software, pero se puede apagar en Gráficos.
 - La profundidad del shadow map se empaqueta en RGBA8: funciona, pero es un
   parche de portabilidad; lo ideal sería un depth texture sampler o CSM.
-- `src/save.rs` usa un formato binario propio con **versión 2** (cargas finitas
+- `src/save.rs` usa un formato binario propio con **versión 3** (cargas finitas
   y `FluidSim` locales). Acepta v1 con valores por defecto y sin fluidos. Si se
   añaden nuevos campos, hay que subir a v3 y mantener la lectura de v2.
 - Los `FluidSim` se guardan con `ox/oz/depth/floor`; las alturas de suelo
@@ -256,11 +267,12 @@ La primera pasada visual ya está, pero el techo ahora está en otros sitios:
 2. **AO y sombras de baja frecuencia**: el AO es por vértice y las sombras son
    un único mapa de 2048² para 128 m, con bordes blocky.
 3. **Geometría de 1 m**: la silueta no puede tener detalle fino; la hierba y las
-   hojas son geometría simple, no cards con alpha.
-4. **Agua y vegetación siguen siendo baratas**: agua sin refracción/reflexión
-   real de la escena; hojas opacas sin transparencia.
+   hojas ya son cards con alpha, pero el terreno sigue limitado por la rejilla.
+4. **Agua**: ya refracta; faltan reflexión real, profundidad por color y
+   cáusticas. La vegetación ya usa alpha cutout.
 
-Meter más triángulos sin normales, mipmaps y postproceso cambia poco.
+Meter más triángulos ya no es lo que falta: el siguiente salto es SSAO, CSM y
+reflexión/profundidad del agua.
 
 ## Dos caminos honestos
 
@@ -271,10 +283,10 @@ Ventaja: no se tira nada de lo hecho. Estado:
 1. ~~Atlas de texturas + triplanar~~ (hecho).
 2. ~~AO por vértice~~ (hecho); falta SSAO de pantalla.
 3. ~~Shadow map direccional~~ (hecho); falta CSM/estabilidad.
-4. Refracción del agua con una render target de la escena (pendiente).
-5. Alpha cutout para hojas y hierba instanciada (pendiente).
-6. Bloom + gradación de color (pendiente; solo hay viñeta).
-7. Normal maps y mipmaps para el atlas (pendiente).
+4. ~~Refracción del agua con una render target de la escena~~ (hecho en 0.8.0).
+5. ~~Alpha cutout para hojas y hierba instanciada~~ (hecho en 0.8.0).
+6. ~~Bloom + gradación de color~~ (hecho en 0.8.0; también FXAA).
+7. ~~Normal maps y mipmaps para el atlas~~ (hecho en 0.8.0).
 
 Límite: GLSL 100 / OpenGL 2.1–3.x. Se puede mejorar mucho, pero no esperar
 calidad de motor moderno.
@@ -289,14 +301,11 @@ verdad; el A se queda a medio camino.
 ## Orden recomendado si se continúa
 
 1. Partir `main.rs` en módulos antes de tocar más gráficos.
-2. Guardado/carga (aunque sea un fichero binario simple): sin esto no se puede
-   probar nada a largo plazo.
-3. Normal maps + mipmaps para el atlas; SSAO de pantalla.
-4. Sombras por cascadas (CSM) y filtrado más suave.
-5. Agua con refracción/reflexión y profundidad usando un render target opaco.
-6. Vegetación con alpha cutout e instancing; hojas con cards.
-7. Bloom + gradación de color y AA.
-8. Recién entonces, más contenido (puertas, escaleras, muebles, audio).
+2. Guardado/carga: ya existe; mantener compatibilidad al añadir campos.
+3. SSAO de pantalla y CSM para las sombras (lo que queda del bloque visual).
+4. Agua con reflexión real y profundidad por color (la refracción screen-space
+   ya está en 0.8.0).
+5. Más contenido jugable (puertas, ventanas, muebles, audio, crafteo).
 
 ## Compilar y probar
 
@@ -328,6 +337,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_RUINS=1` imprime posiciones de ruinas/rocas; `AETHERIA_STATS=1` imprime tierra/alturas/spawn.
 - `AETHERIA_LAVATEST=1` vierte lava en agua natural; `AETHERIA_MIXTEST=1` junta agua y lava; `AETHERIA_NOWATER=1` oculta el agua para aislar artefactos.
 - `AETHERIA_BUCKETTEST=1` vierte una carga a los pies, deja la cubeta a 0/8 y prueba la recarga conservativa desde el charco; `AETHERIA_WATERPIT=1` excava una cuenca y vierte en el borde; `AETHERIA_WATERFALL=1` crea un montículo y vierte agua encima; `AETHERIA_FLUIDDEBUG=1` imprime el volumen cargado en m³.
+- `AETHERIA_NOBLOOM=1` desactiva bloom/blur (mantiene FXAA y grading); `AETHERIA_NOGRASS=1` y `AETHERIA_NOTREES=1` aíslan la vegetación para depurar el alpha; `AETHERIA_ATLASVIEW=1` dibuja el atlas empaquetado; `AETHERIA_ATLAS_PNG` y `AETHERIA_ATLAS_MIP_PNG` exportan las dos mitades.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

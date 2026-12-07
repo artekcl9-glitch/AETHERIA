@@ -5,6 +5,7 @@ varying vec3 v_world;
 varying vec2 v_uv;
 varying float v_dist;
 varying float v_alpha;
+varying vec2 v_screen;
 
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
@@ -15,6 +16,7 @@ uniform float u_fog_density;
 uniform float u_underwater;
 uniform float u_exposure;
 uniform float u_time;
+uniform sampler2D u_refract;
 
 float wave(vec2 p, float t) {
     return sin(p.x * 0.31 + t * 0.85) * 0.065
@@ -63,6 +65,11 @@ void main() {
     vec3 shallow = vec3(0.022, 0.17, 0.20);
     vec3 reflection = u_sky_color * 0.50 + u_sun_color * 0.16;
     vec3 color = mix(mix(deep, shallow, 0.40), reflection, fres);
+
+    // Screen-space refraction from the opaque copy of the scene.
+    vec2 ruv = clamp(v_screen + N.xz * 0.010, vec2(0.002), vec2(0.998));
+    vec3 refr = texture2D(u_refract, ruv).rgb;
+    color = mix(color, refr * vec3(0.55, 0.78, 0.92), 0.14);
 
     vec3 H = normalize(L + V);
     float spec = pow(max(dot(N, H), 0.0), 420.0) * 1.7;

@@ -14,6 +14,7 @@ uniform vec3 u_camera_pos;
 
 varying vec3 v_world;
 varying vec2 v_uv;
+varying vec2 v_screen;
 varying float v_dist;
 varying float v_alpha;
 
@@ -32,4 +33,5 @@ void main() {
     v_dist = length(wp.xyz - u_camera_pos);
     v_alpha = color0.a / 255.0;
     gl_Position = Projection * wp;
+    v_screen = gl_Position.xy / gl_Position.w * 0.5 + 0.5;
 }

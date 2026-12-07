@@ -199,6 +199,19 @@ fn tile(id: u32, u: f32, v: f32, px: u32, py: u32) -> (f32, f32, f32) {
             let d = (0.50 + tone * 0.16 + grain * 0.20) * (0.55 + 0.45 * seam);
             (d * 1.04, d * 0.90, d * 0.76)
         }
+        12 => {
+            // Grass card: bright blades; alpha is generated separately.
+            let n = fbm(u, v, 8, 131, 3);
+            let d = 0.78 + n * 0.22;
+            (d * 0.66, d * 0.98, d * 0.46)
+        }
+        13 => {
+            // Leaf card: clustered foliage with dark gaps; alpha separate.
+            let clump = fbm(u, v, 10, 141, 4);
+            let fine = pnoise2(u * 26.0, v * 26.0, 26, 26, 143);
+            let d = 0.55 + clump * 0.30 + fine * 0.20;
+            (d * 0.72, d * 1.04, d * 0.50)
+        }
         _ => {
             let n = fbm(u, v, 6, 7, 3);
             let d = 0.55 + n * 0.25;
@@ -207,9 +220,132 @@ fn tile(id: u32, u: f32, v: f32, px: u32, py: u32) -> (f32, f32, f32) {
     }
 }
 
-pub fn build_material_atlas() -> Texture2D {
+/// Alpha mask for the cutout cards (grass and leaves). Returns 1.0 for solid
+/// pixels and 0.0 for holes, so `terrain.frag` can `discard` the gaps.
+fn card_alpha(id: u32, u: f32, v: f32) -> f32 {
+    if id == 12 {
+        // Grass card: seven curved blades rooted at the bottom of the tile.
+        let h = 1.0 - v;
+        let mut a = 0.0;
+        for i in 0..7u32 {
+            let s = i * 97;
+            let bx = 0.08 + i as f32 / 6.0 * 0.84
+                + (hash2(i as i32, 0, 700 + s) - 0.5) * 0.045;
+            let height = 0.52 + hash2(i as i32, 1, 701 + s) * 0.42;
+            if h > height {
+                continue;
+            }
+            let t = (h / height).clamp(0.0, 1.0);
+            let bend = (hash2(i as i32, 2, 702 + s) - 0.5) * 0.20 * t * t;
+            let width = 0.014 + 0.020 * (1.0 - t);
+            if (u - (bx + bend)).abs() < width {
+                a = 1.0;
+            }
+        }
+        a
+    } else if id == 13 {
+        // Leaf card: overlapping leaf blobs with a few holes for the sky.
+        let mut a = 0.0;
+        for i in 0..11u32 {
+            let s = i * 131;
+            let cx = 0.14 + hash2(i as i32, 3, 800 + s) * 0.72;
+            let cy = 0.12 + hash2(i as i32, 4, 801 + s) * 0.76;
+            let rx = 0.085 + hash2(i as i32, 5, 802 + s) * 0.16;
+            let ry = 0.065 + hash2(i as i32, 6, 803 + s) * 0.14;
+            let dx = (u - cx) / rx;
+            let dy = (v - cy) / ry;
+            if dx * dx + dy * dy < 1.0 {
+                a = 1.0;
+            }
+        }
+        for i in 0..4u32 {
+            let s = i * 71;
+            let cx = 0.20 + hash2(i as i32, 7, 810 + s) * 0.60;
+            let cy = 0.18 + hash2(i as i32, 8, 811 + s) * 0.64;
+            let r = 0.018 + hash2(i as i32, 9, 812 + s) * 0.034;
+            let dx = (u - cx) / r;
+            let dy = (v - cy) / r;
+            if dx * dx + dy * dy < 1.0 {
+                a = 0.0;
+            }
+        }
+        a
+    } else {
+        1.0
+    }
+}
+
+/// UV inside an atlas tile, with a small inset so linear filtering does not
+/// bleed between neighbouring materials. `u`/`v` are local card coordinates.
+pub fn card_uv(id: u32, u: f32, v: f32) -> Vec2 {
+    let idx = (id.max(1) - 1) as f32;
+    let cell = vec2((idx as u32 % COLS) as f32, (idx as u32 / COLS) as f32);
+    let f = vec2(0.035 + u.clamp(0.0, 1.0) * 0.93, 0.035 + v.clamp(0.0, 1.0) * 0.93);
+    // The packed texture is 1024×512: the left half is the colour atlas and
+    // the right half is the prefiltered mip level. Only X is halved.
+    vec2((cell.x + f.x) * 0.125, (cell.y + f.y) * 0.25)
+}
+
+/// Simple box-filtered mip level used by the terrain shader at distance. This
+/// is a real second texture rather than `glGenerateMipmap`, which macroquad
+/// does not expose for `Texture2D`.
+fn downsample(src: &Image, factor: u32) -> Image {
+    let dw = (src.width as u32 / factor).max(1);
+    let dh = (src.height as u32 / factor).max(1);
+    let mut dst = Image::gen_image_color(dw as u16, dh as u16, Color::new(0.5, 0.5, 0.5, 1.0));
+    for y in 0..dh {
+        for x in 0..dw {
+            let mut sum = [0.0f32; 4];
+            let mut n = 0.0f32;
+            for sy in 0..factor {
+                for sx in 0..factor {
+                    let px = (x * factor + sx).min(src.width as u32 - 1);
+                    let py = (y * factor + sy).min(src.height as u32 - 1);
+                    let i = ((py * src.width as u32 + px) * 4) as usize;
+                    sum[0] += src.bytes[i] as f32;
+                    sum[1] += src.bytes[i + 1] as f32;
+                    sum[2] += src.bytes[i + 2] as f32;
+                    sum[3] += src.bytes[i + 3] as f32;
+                    n += 1.0;
+                }
+            }
+            let i = ((y * dw + x) * 4) as usize;
+            for c in 0..4 {
+                dst.bytes[i + c] = (sum[c] / n) as u8;
+            }
+        }
+    }
+    dst
+}
+
+/// Nearest-neighbour upscale used to pack the prefiltered mip level back into
+/// the same 512×512 half as the colour atlas.
+fn upscale_nearest(src: &Image, w: u32, h: u32) -> Image {
+    let mut dst = Image::gen_image_color(w as u16, h as u16, Color::new(0.5, 0.5, 0.5, 1.0));
+    for y in 0..h {
+        for x in 0..w {
+            let sx = (x * src.width as u32 / w).min(src.width as u32 - 1);
+            let sy = (y * src.height as u32 / h).min(src.height as u32 - 1);
+            let si = ((sy * src.width as u32 + sx) * 4) as usize;
+            let di = ((y * w + x) * 4) as usize;
+            for c in 0..4 {
+                dst.bytes[di + c] = src.bytes[si + c];
+            }
+        }
+    }
+    dst
+}
+
+pub struct AtlasTextures {
+    /// Packed 1024×512 texture: colour atlas on the left, prefiltered mip on
+    /// the right. Both halves are sampled through macroquad's reserved
+    /// `Texture` sampler, which is reliably bound to the mesh texture.
+    pub color: Texture2D,
+}
+
+pub fn build_material_atlas() -> AtlasTextures {
     let mut image = Image::gen_image_color(ATLAS as u16, ATLAS as u16, Color::new(0.5, 0.5, 0.5, 1.0));
-    for id in 1..=11u32 {
+    for id in 1..=13u32 {
         let slot = id - 1;
         let ox = (slot % COLS) * TILE;
         let oy = (slot / COLS) * TILE;
@@ -218,18 +354,54 @@ pub fn build_material_atlas() -> Texture2D {
                 let u = (x as f32 + 0.5) / TILE as f32;
                 let v = (y as f32 + 0.5) / TILE as f32;
                 let (r, g, b) = tile(id, u, v, x, y);
+                let a = card_alpha(id, u, v);
                 let idx = (((oy + y) * ATLAS + (ox + x)) * 4) as usize;
                 image.bytes[idx] = (r.clamp(0.0, 1.0) * 255.0) as u8;
                 image.bytes[idx + 1] = (g.clamp(0.0, 1.0) * 255.0) as u8;
                 image.bytes[idx + 2] = (b.clamp(0.0, 1.0) * 255.0) as u8;
-                image.bytes[idx + 3] = 255;
+                image.bytes[idx + 3] = (a.clamp(0.0, 1.0) * 255.0) as u8;
             }
+        }
+    }
+    if std::env::var("AETHERIA_ATLAS_DEBUG").is_ok() {
+        for (id, x, y) in [(12u32, 64u32, 64u32), (12, 20, 64), (13, 64, 64), (13, 20, 64)] {
+            let slot = id - 1;
+            let ox = (slot % COLS) * TILE;
+            let oy = (slot / COLS) * TILE;
+            let i = (((oy + y) * ATLAS + (ox + x)) * 4) as usize;
+            println!(
+                "atlas id {id} at {x},{y}: rgba {} {} {} {}",
+                image.bytes[i], image.bytes[i + 1], image.bytes[i + 2], image.bytes[i + 3]
+            );
         }
     }
     if let Ok(path) = std::env::var("AETHERIA_ATLAS_PNG") {
         image.export_png(&path);
     }
-    let texture = Texture2D::from_image(&image);
+    let mip_small = downsample(&image, 4);
+    let mip = upscale_nearest(&mip_small, ATLAS, ATLAS);
+    if let Ok(path) = std::env::var("AETHERIA_ATLAS_MIP_PNG") {
+        mip.export_png(&path);
+    }
+    // Pack colour and mip into one texture so both are reached through the
+    // reserved `Texture` sampler (custom sampler slots are unreliable here).
+    let mut packed = Image::gen_image_color(
+        (ATLAS * 2) as u16,
+        ATLAS as u16,
+        Color::new(0.5, 0.5, 0.5, 1.0),
+    );
+    for y in 0..ATLAS {
+        for x in 0..(ATLAS * 2) {
+            let src = if x < ATLAS { &image } else { &mip };
+            let sx = if x < ATLAS { x } else { x - ATLAS };
+            let si = ((y * ATLAS + sx) * 4) as usize;
+            let di = ((y * ATLAS * 2 + x) * 4) as usize;
+            for c in 0..4 {
+                packed.bytes[di + c] = src.bytes[si + c];
+            }
+        }
+    }
+    let texture = Texture2D::from_image(&packed);
     texture.set_filter(FilterMode::Linear);
-    texture
+    AtlasTextures { color: texture }
 }

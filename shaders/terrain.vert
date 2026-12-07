@@ -15,6 +15,7 @@ varying vec3 v_normal;
 varying vec4 v_color;
 varying float v_mat;
 varying float v_dist;
+varying vec2 v_uv;
 
 void main() {
     vec4 wp = Model * vec4(position, 1.0);
@@ -23,5 +24,6 @@ void main() {
     v_mat = normal.w;
     v_color = color0 / 255.0;
     v_dist = length(wp.xyz - u_camera_pos);
+    v_uv = texcoord;
     gl_Position = Projection * wp;
 }

@@ -1,4 +1,4 @@
-//! Binary savegame (version 1).
+//! Binary savegame (version 3).
 //!
 //! The world is a deterministic density field, so we do not store the whole
 //! 25 MB voxel grid. We store the brush edits (replayed on load), the built
@@ -14,7 +14,7 @@ use crate::world::{WORLD_X, WORLD_Z};
 use super::{FluidKind, FluidSim, Game, PieceShape, Settings, Structure, SIM_N};
 
 const MAGIC: &[u8; 4] = b"AETH";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 
 pub fn save_path() -> String {
     std::env::var("AETHERIA_SAVE").unwrap_or_else(|_| "savegame.aeth".to_string())
@@ -53,6 +53,7 @@ pub struct SavedSettings {
     pub shadows: bool,
     pub grass: bool,
     pub vignette: bool,
+    pub bloom: bool,
 }
 
 impl SavedSettings {
@@ -77,6 +78,7 @@ impl SavedSettings {
             shadows: s.shadows,
             grass: s.grass,
             vignette: s.vignette,
+            bloom: s.bloom,
         }
     }
 
@@ -100,6 +102,7 @@ impl SavedSettings {
         s.shadows = self.shadows;
         s.grass = self.grass;
         s.vignette = self.vignette;
+        s.bloom = self.bloom;
     }
 }
 
@@ -377,6 +380,8 @@ fn encode(save: &SaveGame) -> Vec<u8> {
     w_bool(&mut b, s.shadows);
     w_bool(&mut b, s.grass);
     w_bool(&mut b, s.vignette);
+    // Version 3: bloom toggle.
+    w_bool(&mut b, s.bloom);
 
     w_vec3(&mut b, save.player.pos);
     w_f32(&mut b, save.player.yaw);
@@ -459,7 +464,7 @@ fn decode(data: &[u8]) -> Option<SaveGame> {
         return None;
     }
     let version = r.u32()?;
-    if version != 1 && version != 2 {
+    if version != 1 && version != 2 && version != 3 {
         return None;
     }
 
@@ -483,6 +488,7 @@ fn decode(data: &[u8]) -> Option<SaveGame> {
         shadows: r.bool()?,
         grass: r.bool()?,
         vignette: r.bool()?,
+        bloom: if version >= 3 { r.bool()? } else { true },
     };
 
     let player = SavedPlayer {

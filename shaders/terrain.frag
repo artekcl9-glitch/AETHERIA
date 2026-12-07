@@ -6,6 +6,7 @@ varying vec3 v_normal;
 varying vec4 v_color;
 varying float v_mat;
 varying float v_dist;
+varying vec2 v_uv;
 
 uniform vec3 u_camera_pos;
 uniform vec3 u_sun_dir;
@@ -19,8 +20,10 @@ uniform float u_underwater;
 uniform float u_exposure;
 uniform float u_time;
 
-// Procedural 4×4 material atlas generated at startup (see src/atlas.rs).
-uniform sampler2D u_atlas;
+// The mesh texture is the packed procedural atlas: colour on the left half
+// and a prefiltered mip level on the right. Macroquad reserves the name
+// `Texture` and always binds the current mesh texture to it.
+uniform sampler2D Texture;
 // Directional shadow map rendered from the sun.
 uniform sampler2D u_shadow;
 uniform mat4 u_light_vp;
@@ -56,19 +59,35 @@ vec2 tile_uv(float id, vec2 uv) {
     float idx = clamp(id - 1.0, 0.0, 15.0);
     vec2 cell = vec2(mod(idx, 4.0), floor(idx / 4.0));
     vec2 f = fract(uv);
-    // Inset by 3% so linear filtering does not bleed into the next tile.
+    // Inset by 3% so linear filtering does not bleed into the next tile. The
+    // packed atlas is 1024 wide: colour is the left half (0..0.5), while the
+    // vertical tile size stays 0.25.
     f = 0.03 + f * 0.94;
-    return (cell + f) * 0.25;
+    return vec2((cell.x + f.x) * 0.125, (cell.y + f.y) * 0.25);
+}
+
+vec3 sample_atlas(vec2 uv, float mip) {
+    return mix(
+        texture2D(Texture, uv).rgb,
+        texture2D(Texture, uv + vec2(0.5, 0.0)).rgb,
+        mip
+    );
 }
 
 vec3 tri_detail(vec3 p, vec3 N, float id, float scale) {
     vec3 w = abs(N);
     w = pow(w, vec3(6.0));
     w /= max(w.x + w.y + w.z, 1e-4);
-    vec3 x = texture2D(u_atlas, tile_uv(id, p.zy * scale)).rgb;
-    vec3 y = texture2D(u_atlas, tile_uv(id, p.xz * scale)).rgb;
-    vec3 z = texture2D(u_atlas, tile_uv(id, p.xy * scale)).rgb;
+    // Blend towards the prefiltered half at distance to avoid shimmering.
+    float mip = smoothstep(18.0, 92.0, v_dist);
+    vec3 x = sample_atlas(tile_uv(id, p.zy * scale), mip);
+    vec3 y = sample_atlas(tile_uv(id, p.xz * scale), mip);
+    vec3 z = sample_atlas(tile_uv(id, p.xy * scale), mip);
     return x * w.x + y * w.y + z * w.z;
+}
+
+float atlas_luma(vec2 uv) {
+    return dot(texture2D(Texture, uv).rgb, vec3(0.30, 0.59, 0.11));
 }
 
 /// Expand the atlas detail around mid-grey so it actually reads in the final
@@ -110,73 +129,127 @@ void main() {
     float mat = floor(v_mat + 0.5);
 
     vec3 albedo = v_color.rgb;
+    bool card = mat > 19.5;
+    float grain = 0.0;
 
-    // Fine procedural grain keeps interpolated surfaces from looking plastic.
-    float grain = vnoise(v_world * 0.9) - 0.5;
-    float fine = vnoise(v_world * 4.7 + 17.0) - 0.5;
-    float micro = vnoise(v_world * 14.0 + 3.0) - 0.5;
-    albedo *= 1.0 + grain * 0.16 + fine * 0.07 + micro * 0.03;
-
-    // Real per-material texture detail from the generated atlas.
-    if (mat > 0.5 && mat < 11.5) {
-        float fade = 1.0 - smoothstep(22.0, 95.0, v_dist);
-        vec3 d1 = detail_contrast(tri_detail(v_world, N, mat, 2.05));
-        vec3 d2 = detail_contrast(tri_detail(v_world, N, mat, 6.10));
-        vec3 d3 = detail_contrast(tri_detail(v_world, N, mat, 13.0));
-        vec3 det = mix(vec3(1.0), d1, 0.82);
-        det *= mix(vec3(1.0), d2, 0.26);
-        det *= mix(vec3(1.0), d3, 0.12);
-        albedo *= mix(vec3(1.0), det, fade);
-    }
-
-    // Broad grass patches plus a cheap procedural normal so even the flat
-    // plain reads as a rough, uneven surface instead of a plastic plane.
-    float patch = vnoise(v_world * 0.12 + vec3(3.1, 1.7, 5.3)) - 0.5;
-    albedo *= 1.0 + patch * (mat > 1.5 && mat < 2.5 ? 0.24 : 0.07);
-    float dn1 = vnoise(v_world * 1.7 + vec3(9.0, 2.0, 4.0)) - 0.5;
-    float dn2 = vnoise(v_world * 7.0 - vec3(4.0, 6.0, 1.0)) - 0.5;
-    N = normalize(N + vec3(dn1 * 0.38 + dn2 * 0.14, 0.0, dn2 * 0.38 - dn1 * 0.14));
-
-    if (mat > 5.5 && mat < 6.5) {
-        // clay: subtle horizontal bands
-        albedo *= 1.0 + sin(v_world.y * 4.0 + grain * 3.0) * 0.04;
-    }
-    if (mat > 2.5 && mat < 3.5) {
-        // stone strata
-        float strata = sin(v_world.y * 2.2 + vnoise(v_world * 0.35) * 5.0);
-        albedo *= 1.0 + strata * 0.045;
-    }
-    if (mat > 6.5 && mat < 7.5) {
-        // wood grain / bark
-        float grain = sin(v_world.y * 4.6 + vnoise(v_world * 0.8) * 5.0);
-        albedo *= 1.0 + grain * 0.07;
-    }
-    if (mat > 7.5 && mat < 8.5) {
-        // leaves: add a little transmitted green light
-        albedo *= 0.9 + 0.18 * max(N.y, 0.0);
-    }
-    if (mat > 10.5 && mat < 11.5) {
-        // Built planks (material 11). Horizontal boards on walls, boards
-        // running along X on floors and ceilings. Dark seams plus a per-board
-        // tone make houses look built instead of painted brown.
-        float coord;
-        float along;
-        if (abs(N.y) < 0.7) {
-            coord = v_world.y;
-            along = abs(N.x) > abs(N.z) ? v_world.z : v_world.x;
-        } else {
-            coord = v_world.z;
-            along = v_world.x;
+    if (card) {
+        // Alpha-cutout card: grass (20) or leaves (21). The atlas tile has a
+        // real alpha mask, so gaps become sky instead of solid geometry.
+        vec4 t = texture2D(Texture, v_uv);
+        if (t.a < 0.42) {
+            discard;
         }
-        float boardf = coord / 0.32;
-        float board = fract(boardf);
-        float seam = smoothstep(0.0, 0.07, min(board, 1.0 - board));
-        albedo *= mix(0.56, 1.0, seam);
-        float id = floor(boardf) + (abs(N.y) >= 0.7 ? 37.0 : 0.0);
-        float tone = hash13(vec3(id, floor(along * 0.65), 4.0));
-        albedo *= 0.88 + tone * 0.24;
-        float grain2 = vnoise(vec3(along * 8.0, id * 5.3, 2.0)) - 0.5;
-        albedo *= 1.0 + grain2 * 0.13;
+        // Cards are lit like foliage, not like a flat wall: bias the normal
+        // towards the sky and compensate the darker vertex tint that used to
+        // be multiplied by an untextured blade colour.
+        albedo = t.rgb * v_color.rgb * (mat > 20.5 ? 1.02 : 0.82);
+        N = normalize(v_normal);
+        if (!gl_FrontFacing) {
+            N = -N;
+        }
+        N = normalize(mix(N, vec3(0.0, 1.0, 0.0), mat > 20.5 ? 0.58 : 0.82));
+        if (mat > 20.5) {
+            // Leaves: a little transmitted green light from the sun.
+            albedo *= 0.92 + 0.20 * max(N.y, 0.0);
+        }
+    } else {
+        // Fine procedural grain keeps interpolated surfaces from looking plastic.
+        grain = vnoise(v_world * 0.9) - 0.5;
+        float fine = vnoise(v_world * 4.7 + 17.0) - 0.5;
+        float micro = vnoise(v_world * 14.0 + 3.0) - 0.5;
+        albedo *= 1.0 + grain * 0.16 + fine * 0.07 + micro * 0.03;
+
+        // Real per-material texture detail from the generated atlas.
+        if (mat > 0.5 && mat < 11.5) {
+            float fade = 1.0 - smoothstep(22.0, 95.0, v_dist);
+            vec3 d1 = detail_contrast(tri_detail(v_world, N, mat, 2.05));
+            vec3 d2 = detail_contrast(tri_detail(v_world, N, mat, 6.10));
+            vec3 d3 = detail_contrast(tri_detail(v_world, N, mat, 13.0));
+            vec3 det = mix(vec3(1.0), d1, 0.82);
+            det *= mix(vec3(1.0), d2, 0.26);
+            det *= mix(vec3(1.0), d3, 0.12);
+            albedo *= mix(vec3(1.0), det, fade);
+        }
+
+        // Broad grass patches plus a cheap procedural normal so even the flat
+        // plain reads as a rough, uneven surface instead of a plastic plane.
+        float patch = vnoise(v_world * 0.12 + vec3(3.1, 1.7, 5.3)) - 0.5;
+        albedo *= 1.0 + patch * (mat > 1.5 && mat < 2.5 ? 0.24 : 0.07);
+        float dn1 = vnoise(v_world * 1.7 + vec3(9.0, 2.0, 4.0)) - 0.5;
+        float dn2 = vnoise(v_world * 7.0 - vec3(4.0, 6.0, 1.0)) - 0.5;
+        N = normalize(N + vec3(dn1 * 0.38 + dn2 * 0.14, 0.0, dn2 * 0.38 - dn1 * 0.14));
+
+        // Normal detail derived from the colour atlas height (finite
+        // differences on the dominant projection). It fades with distance so
+        // far terrain stays calm.
+        if (mat > 0.5 && mat < 11.5) {
+            float nfade = 1.0 - smoothstep(14.0, 70.0, v_dist);
+            vec3 w = abs(N);
+            vec2 uv;
+            vec3 tangent;
+            vec3 bitangent;
+            if (w.y >= w.x && w.y >= w.z) {
+                uv = tile_uv(mat, v_world.xz * 4.1);
+                tangent = vec3(1.0, 0.0, 0.0);
+                bitangent = vec3(0.0, 0.0, 1.0);
+            } else if (w.x >= w.z) {
+                uv = tile_uv(mat, v_world.zy * 4.1);
+                tangent = vec3(0.0, 0.0, 1.0);
+                bitangent = vec3(0.0, 1.0, 0.0);
+            } else {
+                uv = tile_uv(mat, v_world.xy * 4.1);
+                tangent = vec3(1.0, 0.0, 0.0);
+                bitangent = vec3(0.0, 1.0, 0.0);
+            }
+            vec2 e = vec2(1.0 / 1024.0, 1.0 / 512.0);
+            vec2 muv = uv + vec2(0.5, 0.0); float h0 = atlas_luma(muv);
+            float hx = atlas_luma(muv + vec2(e.x, 0.0));
+            float hy = atlas_luma(muv + vec2(0.0, e.y));
+            vec2 grad = vec2(hx - h0, hy - h0) * 3.0;
+            N = normalize(N - tangent * grad.x * nfade - bitangent * grad.y * nfade);
+        }
+
+        if (mat > 5.5 && mat < 6.5) {
+            // clay: subtle horizontal bands
+            albedo *= 1.0 + sin(v_world.y * 4.0 + grain * 3.0) * 0.04;
+        }
+        if (mat > 2.5 && mat < 3.5) {
+            // stone strata
+            float strata = sin(v_world.y * 2.2 + vnoise(v_world * 0.35) * 5.0);
+            albedo *= 1.0 + strata * 0.045;
+        }
+        if (mat > 6.5 && mat < 7.5) {
+            // wood grain / bark
+            float wood_grain = sin(v_world.y * 4.6 + vnoise(v_world * 0.8) * 5.0);
+            albedo *= 1.0 + wood_grain * 0.07;
+        }
+        if (mat > 7.5 && mat < 8.5) {
+            // leaves block: add a little transmitted green light
+            albedo *= 0.9 + 0.18 * max(N.y, 0.0);
+        }
+        if (mat > 10.5 && mat < 11.5) {
+            // Built planks (material 11). Horizontal boards on walls, boards
+            // running along X on floors and ceilings. Dark seams plus a per-board
+            // tone make houses look built instead of painted brown.
+            float coord;
+            float along;
+            if (abs(N.y) < 0.7) {
+                coord = v_world.y;
+                along = abs(N.x) > abs(N.z) ? v_world.z : v_world.x;
+            } else {
+                coord = v_world.z;
+                along = v_world.x;
+            }
+            float boardf = coord / 0.32;
+            float board = fract(boardf);
+            float seam = smoothstep(0.0, 0.07, min(board, 1.0 - board));
+            albedo *= mix(0.56, 1.0, seam);
+            float id = floor(boardf) + (abs(N.y) >= 0.7 ? 37.0 : 0.0);
+            float tone = hash13(vec3(id, floor(along * 0.65), 4.0));
+            albedo *= 0.88 + tone * 0.24;
+            float grain2 = vnoise(vec3(along * 8.0, id * 5.3, 2.0)) - 0.5;
+            albedo *= 1.0 + grain2 * 0.13;
+        }
     }
 
     float ndl = max(dot(N, L), 0.0);

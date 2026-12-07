@@ -6,6 +6,7 @@
 
 use macroquad::prelude::*;
 
+use crate::atlas;
 use crate::inventory::Substance;
 use crate::world::World;
 
@@ -92,15 +93,9 @@ pub fn build_grass_mesh(
             if edge <= 0.02 {
                 continue;
             }
-            let normal = vec3(h - hx, 0.55, h - hz).normalize_or_zero();
-            let normal = if normal.length_squared() < 0.1 {
-                vec3(0.0, 1.0, 0.0)
-            } else {
-                (normal + vec3(0.0, 1.0, 0.0)).normalize_or_zero()
-            };
             let tuft_tint = 0.82 + rand01(cell_seed, 4) * 0.36;
-            let dark = base * 0.30 * tuft_tint;
-            let light = base * 0.72 * tuft_tint;
+            let dark = base * 0.75 * tuft_tint;
+            let light = base * 1.10 * tuft_tint;
             let dark = [
                 (dark.x.clamp(0.0, 1.0) * 255.0) as u8,
                 (dark.y.clamp(0.0, 1.0) * 255.0) as u8,
@@ -114,34 +109,41 @@ pub fn build_grass_mesh(
                 255,
             ];
 
-            for blade in 0..2u32 {
-                let angle = rand01(cell_seed, 10 + blade) * std::f32::consts::TAU;
+            // Alpha-cutout cards: three crossed quads per tuft. The atlas
+            // supplies the blade silhouette, so a single card is a whole
+            // clump of grass instead of two opaque triangles.
+            let base_angle = rand01(cell_seed, 10) * std::f32::consts::TAU;
+            let card_w = (0.11 + rand01(cell_seed, 11) * 0.07) * edge;
+            let card_h = (0.17 + rand01(cell_seed, 12) * 0.18) * edge;
+            let b = vec3(x, sy + 0.012, z);
+            for k in 0..2u32 {
+                let angle = base_angle + k as f32 * std::f32::consts::PI / 2.0;
                 let (s, c) = angle.sin_cos();
-                let side = vec3(-s, 0.0, c) * 0.012;
-                let height = (0.14 + rand01(cell_seed, 20 + blade) * 0.26) * edge;
-                let bend = vec3(c, 0.0, s)
-                    * (0.03 + rand01(cell_seed, 30 + blade) * 0.10)
-                    * edge;
-                let b = vec3(x, sy + 0.015, z);
-                let tl = b + vec3(0.0, height, 0.0) + bend - side * 0.18;
-                let tr = b + vec3(0.0, height, 0.0) + bend + side * 0.18;
+                let dir = vec3(c, 0.0, s);
+                let side = dir * card_w;
+                let bend = dir * (0.02 + rand01(cell_seed, 13 + k) * 0.07) * edge;
+                let top = b + vec3(0.0, card_h, 0.0) + bend;
                 let bl = b - side;
                 let br = b + side;
+                let tr = top + side;
+                let tl = top - side;
                 if vertices.len() + 4 > 65_000 {
                     break;
                 }
+                let n = (dir.cross(vec3(0.0, 1.0, 0.0)) + vec3(0.0, 0.55, 0.0))
+                    .normalize_or_zero();
                 let i0 = vertices.len() as u16;
-                for (p, col, sway) in [
-                    (bl, dark, 0.0),
-                    (br, dark, 0.0),
-                    (tr, light, 1.0),
-                    (tl, light, 1.0),
+                for (p, col, uv, sway) in [
+                    (bl, dark, atlas::card_uv(12, 0.0, 1.0), 0.0f32),
+                    (br, dark, atlas::card_uv(12, 1.0, 1.0), 0.0),
+                    (tr, light, atlas::card_uv(12, 1.0, 0.0), 1.0),
+                    (tl, light, atlas::card_uv(12, 0.0, 0.0), 1.0),
                 ] {
                     vertices.push(Vertex {
                         position: p,
-                        uv: vec2(sway, 0.0),
+                        uv,
                         color: col,
-                        normal: vec4(normal.x, normal.y, normal.z, 20.0),
+                        normal: vec4(n.x, n.y, n.z, sway),
                     });
                 }
                 indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);

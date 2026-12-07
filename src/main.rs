@@ -33,7 +33,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.7.4-agua";
+const GAME_BUILD: &str = "0.8.0-visual";
 
 // Finite bucket charges. The world sea stays as landscape water; the player
 // bucket is a finite tool and only refills by draining a local puddle.
@@ -81,6 +81,7 @@ struct Settings {
     shadows: bool,
     grass: bool,
     vignette: bool,
+    bloom: bool,
 }
 
 impl Default for Settings {
@@ -108,6 +109,7 @@ impl Default for Settings {
             shadows: true,
             grass: true,
             vignette: true,
+            bloom: true,
         }
     }
 }
@@ -142,6 +144,7 @@ impl Settings {
 struct Materials {
     terrain: Material,
     grass: Material,
+    foliage: Material,
     water: Material,
     water_sim: Material,
     sky: Material,
@@ -151,6 +154,15 @@ struct Materials {
     vignette: Material,
     shadow_target: RenderTarget,
     shadow_depth: Material,
+    atlas_preview: Texture2D,
+    scene_target: RenderTarget,
+    bloom_a: RenderTarget,
+    bloom_b: RenderTarget,
+    refract_target: RenderTarget,
+    copy: Material,
+    bloom_bright: Material,
+    bloom_blur: Material,
+    composite: Material,
 }
 
 fn terrain_uniforms() -> Vec<UniformDesc> {
@@ -181,6 +193,48 @@ fn load_materials() -> Materials {
             depth: true,
         },
     );
+    let sw = (screen_width() as u32).max(1);
+    let sh = (screen_height() as u32).max(1);
+    let bw = (sw / 4).max(1);
+    let bh = (sh / 4).max(1);
+    let scene_target = render_target_ex(
+        sw,
+        sh,
+        RenderTargetParams {
+            sample_count: 1,
+            depth: true,
+        },
+    );
+    scene_target.texture.set_filter(FilterMode::Linear);
+    let bloom_a = render_target_ex(
+        bw,
+        bh,
+        RenderTargetParams {
+            sample_count: 1,
+            depth: false,
+        },
+    );
+    bloom_a.texture.set_filter(FilterMode::Linear);
+    let bloom_b = render_target_ex(
+        bw,
+        bh,
+        RenderTargetParams {
+            sample_count: 1,
+            depth: false,
+        },
+    );
+    bloom_b.texture.set_filter(FilterMode::Linear);
+    // Opaque copy for screen-space water refraction. Water is drawn after
+    // this copy, so sampling it never reads and writes the same target.
+    let refract_target = render_target_ex(
+        sw,
+        sh,
+        RenderTargetParams {
+            sample_count: 1,
+            depth: false,
+        },
+    );
+    refract_target.texture.set_filter(FilterMode::Linear);
 
     let terrain = load_material(
         ShaderSource::Glsl {
@@ -195,12 +249,11 @@ fn load_materials() -> Materials {
                 ..Default::default()
             },
             uniforms: terrain_uniforms(),
-            textures: vec!["u_atlas".to_string(), "u_shadow".to_string()],
+            textures: vec!["u_shadow".to_string()],
         },
     )
     .expect("terrain shader failed to compile");
-    let atlas_texture = atlas::build_material_atlas();
-    terrain.set_texture("u_atlas", atlas_texture.clone());
+    let atlas_preview = atlas::build_material_atlas().color;
     // The shadow map is packed into the colour target (RGBA8). Sampling a
     // depth attachment is not portable across GL/GLES backends, so depth is
     // encoded as 24-bit RGBA instead.
@@ -222,12 +275,32 @@ fn load_materials() -> Materials {
                 ..Default::default()
             },
             uniforms: terrain_uniforms(),
-            textures: vec!["u_atlas".to_string(), "u_shadow".to_string()],
+            textures: vec!["u_shadow".to_string()],
         },
     )
     .expect("grass shader failed to compile");
-    grass.set_texture("u_atlas", atlas_texture);
     grass.set_texture("u_shadow", shadow_target.texture.clone());
+
+    // Double-sided terrain material for alpha-cutout leaf cards. It keeps the
+    // same lighting as the rest of the vegetation but does not apply wind.
+    let foliage = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/terrain.vert"),
+            fragment: include_str!("../shaders/terrain.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                ..Default::default()
+            },
+            uniforms: terrain_uniforms(),
+            textures: vec!["u_shadow".to_string()],
+        },
+    )
+    .expect("foliage shader failed to compile");
+    foliage.set_texture("u_shadow", shadow_target.texture.clone());
 
     let water = load_material(
         ShaderSource::Glsl {
@@ -265,10 +338,11 @@ fn load_materials() -> Materials {
                 UniformDesc::new("u_time", UniformType::Float1),
                 UniformDesc::new("u_wave_scale", UniformType::Float1),
             ],
-            textures: vec![],
+            textures: vec!["u_refract".to_string()],
         },
     )
     .expect("water shader failed to compile");
+    water.set_texture("u_refract", refract_target.texture.clone());
 
     // Same shader, but back-face culling. Used for the local water sheets so
     // the player does not see the underside of the 25 cm simulation tiles
@@ -307,10 +381,11 @@ fn load_materials() -> Materials {
                 UniformDesc::new("u_time", UniformType::Float1),
                 UniformDesc::new("u_wave_scale", UniformType::Float1),
             ],
-            textures: vec![],
+            textures: vec!["u_refract".to_string()],
         },
     )
     .expect("water sim shader failed to compile");
+    water_sim.set_texture("u_refract", refract_target.texture.clone());
 
     let sky = load_material(
         ShaderSource::Glsl {
@@ -469,9 +544,89 @@ fn load_materials() -> Materials {
     )
     .expect("shadow pass shader failed to compile");
 
+    let bloom_bright = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/post.vert"),
+            fragment: include_str!("../shaders/bloom_bright.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Always,
+                depth_write: false,
+                ..Default::default()
+            },
+            uniforms: vec![UniformDesc::new("u_threshold", UniformType::Float1)],
+            textures: vec!["u_scene".to_string()],
+        },
+    )
+    .expect("bloom bright shader failed to compile");
+    bloom_bright.set_texture("u_scene", scene_target.texture.clone());
+
+    let bloom_blur = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/post.vert"),
+            fragment: include_str!("../shaders/bloom_blur.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Always,
+                depth_write: false,
+                ..Default::default()
+            },
+            uniforms: vec![UniformDesc::new("u_texel", UniformType::Float2)],
+            textures: vec!["u_src".to_string()],
+        },
+    )
+    .expect("bloom blur shader failed to compile");
+
+    let composite = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/post.vert"),
+            fragment: include_str!("../shaders/composite.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Always,
+                depth_write: false,
+                ..Default::default()
+            },
+            uniforms: vec![
+                UniformDesc::new("u_texel", UniformType::Float2),
+                UniformDesc::new("u_bloom_strength", UniformType::Float1),
+            ],
+            textures: vec!["u_scene".to_string(), "u_bloom".to_string()],
+        },
+    )
+    .expect("composite shader failed to compile");
+    composite.set_texture("u_scene", scene_target.texture.clone());
+    composite.set_texture("u_bloom", bloom_a.texture.clone());
+
+    let copy = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/post.vert"),
+            fragment: include_str!("../shaders/copy.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Always,
+                depth_write: false,
+                ..Default::default()
+            },
+            uniforms: vec![],
+            textures: vec!["u_src".to_string()],
+        },
+    )
+    .expect("copy shader failed to compile");
+    copy.set_texture("u_src", scene_target.texture.clone());
+
     Materials {
         terrain,
         grass,
+        foliage,
         water,
         water_sim,
         sky,
@@ -481,6 +636,15 @@ fn load_materials() -> Materials {
         vignette,
         shadow_target,
         shadow_depth,
+        atlas_preview,
+        scene_target,
+        bloom_a,
+        bloom_b,
+        refract_target,
+        copy,
+        bloom_bright,
+        bloom_blur,
+        composite,
     }
 }
 
@@ -1638,6 +1802,31 @@ fn add_quad(
     }
 }
 
+/// Fullscreen quad used by the bloom/composite passes.
+fn screen_quad(w: f32, h: f32) -> Mesh {
+    let mut vertices = Vec::with_capacity(4);
+    let mut indices = Vec::with_capacity(6);
+    for (x, y, u, v) in [
+        (0.0, 0.0, 0.0, 0.0),
+        (w, 0.0, 1.0, 0.0),
+        (w, h, 1.0, 1.0),
+        (0.0, h, 0.0, 1.0),
+    ] {
+        vertices.push(Vertex {
+            position: vec3(x, y, 0.0),
+            uv: vec2(u, v),
+            color: [255, 255, 255, 255],
+            normal: vec4(0.0, 0.0, 1.0, 0.0),
+        });
+    }
+    indices.extend_from_slice(&[0, 1, 2, 0, 2, 3]);
+    Mesh {
+        vertices,
+        indices,
+        texture: None,
+    }
+}
+
 /// Material id used when drawing a built piece.
 fn piece_material(substance: Substance) -> f32 {
     // Built wood uses its own material id (11) so the shader can draw real
@@ -2253,23 +2442,44 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
                     (rnd() - 0.5) * 2.6,
                 );
             let r = 0.40 + rnd() * 0.42;
-            let radii = vec3(r, r * (0.76 + rnd() * 0.30), r);
             let tint = 0.72 + rnd() * 0.46;
-            let col = u8c(leaf * tint);
-            let start = vertices.len();
-            push_ellipsoid(
-                &mut vertices,
-                &mut indices,
-                Vec3::ZERO,
-                0.0,
-                c,
-                radii,
-                None,
-                0.0,
-                col,
-            );
-            for v in &mut vertices[start..] {
-                v.normal.w = 8.0;
+            let bottom = u8c(leaf * tint * 1.05);
+            let top = u8c(leaf * tint * 1.40);
+            let base_angle = rnd() * std::f32::consts::TAU;
+            // Three crossed alpha cards per cluster. The atlas leaves cut out
+            // the silhouette, so foliage looks leafy instead of like a solid
+            // plastic ellipsoid.
+            for k in 0..3u32 {
+                let angle = base_angle + k as f32 * std::f32::consts::PI / 3.0;
+                let (s, cang) = angle.sin_cos();
+                let dir = vec3(cang, 0.0, s);
+                let side = dir * r;
+                let up = vec3(0.0, r * (0.82 + rnd() * 0.22), 0.0);
+                let bl = c - side;
+                let br = c + side;
+                let tr = c + side + up;
+                let tl = c - side + up;
+                let n = (dir.cross(vec3(0.0, 1.0, 0.0))
+                    + vec3(0.0, 0.62, 0.0))
+                .normalize_or_zero();
+                if vertices.len() + 4 > 60_000 {
+                    break;
+                }
+                let i0 = vertices.len() as u16;
+                for (p, col, uv) in [
+                    (bl, bottom, atlas::card_uv(13, 0.0, 1.0)),
+                    (br, bottom, atlas::card_uv(13, 1.0, 1.0)),
+                    (tr, top, atlas::card_uv(13, 1.0, 0.0)),
+                    (tl, top, atlas::card_uv(13, 0.0, 0.0)),
+                ] {
+                    vertices.push(Vertex {
+                        position: p,
+                        uv,
+                        color: col,
+                        normal: vec4(n.x, n.y, n.z, 21.0),
+                    });
+                }
+                indices.extend_from_slice(&[i0, i0 + 1, i0 + 2, i0, i0 + 2, i0 + 3]);
             }
         }
     }
@@ -5258,6 +5468,13 @@ impl Game {
         let sw = screen_width();
         let sh = screen_height();
 
+        // The 3D scene renders to an offscreen target so bloom, grading and
+        // FXAA can be applied before the HUD.
+        let mut scene_cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, sw, sh));
+        scene_cam.render_target = Some(materials.scene_target.clone());
+        set_camera(&scene_cam);
+        clear_background(Color::new(0.008, 0.013, 0.022, 1.0));
+
         let right = forward.cross(vec3(0.0, 1.0, 0.0)).normalize_or_zero();
         let right = if right.length_squared() < 0.1 {
             vec3(1.0, 0.0, 0.0)
@@ -5382,7 +5599,7 @@ impl Game {
             fovy: fov,
             aspect: None,
             projection: Projection::Perspective,
-            render_target: None,
+            render_target: Some(materials.scene_target.clone()),
             viewport: None,
             z_near: 0.05,
             z_far: 640.0,
@@ -5440,22 +5657,28 @@ impl Game {
             }
         }
 
-        // Mesh trees (real trunks, branches and foliage clusters).
-        for (i, (tree, mesh)) in self
-            .world
-            .trees
-            .iter()
-            .zip(self.tree_meshes.iter())
-            .enumerate()
-        {
-            if !self.tree_alive.get(i).copied().unwrap_or(false) {
-                continue;
-            }
-            let d2 = (vec3(tree.x, tree.ground, tree.z) - eye).length_squared();
-            if d2 <= radius2 {
-                draw_mesh(mesh);
+        // Mesh trees (real trunks, branches and alpha-cutout foliage cards).
+        set_terrain_uniforms(&materials.foliage);
+        gl_use_material(&materials.foliage);
+        if std::env::var("AETHERIA_NOTREES").is_err() {
+            for (i, (tree, mesh)) in self
+                .world
+                .trees
+                .iter()
+                .zip(self.tree_meshes.iter())
+                .enumerate()
+            {
+                if !self.tree_alive.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                let d2 = (vec3(tree.x, tree.ground, tree.z) - eye).length_squared();
+                if d2 <= radius2 {
+                    draw_mesh(mesh);
+                }
             }
         }
+        set_terrain_uniforms(&materials.terrain);
+        gl_use_material(&materials.terrain);
 
         // Player-built walls and floors share the terrain lighting.
         if !self.structure_mesh.vertices.is_empty() {
@@ -5469,7 +5692,10 @@ impl Game {
         }
 
         // Local grass tufts. Double-sided material, same lighting as terrain.
-        if settings.grass && !self.grass_mesh.vertices.is_empty() {
+        if settings.grass
+            && std::env::var("AETHERIA_NOGRASS").is_err()
+            && !self.grass_mesh.vertices.is_empty()
+        {
             set_terrain_uniforms(&materials.grass);
             gl_use_material(&materials.grass);
             draw_mesh(&self.grass_mesh);
@@ -5504,6 +5730,20 @@ impl Game {
         }
 
         // ---- Water ----------------------------------------------------
+        // Copy the opaque scene first. Water samples this copy for refraction;
+        // it never samples the target it is currently writing to.
+        {
+            let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, sw, sh));
+            cam.render_target = Some(materials.refract_target.clone());
+            set_camera(&cam);
+            clear_background(BLACK);
+            gl_use_material(&materials.copy);
+            materials
+                .copy
+                .set_texture("u_src", materials.scene_target.texture.clone());
+            draw_mesh(&screen_quad(sw, sh));
+            set_camera(&camera);
+        }
         if std::env::var("AETHERIA_NOWATER").is_err() {
             gl_use_material(&materials.water);
             materials.water.set_uniform("u_camera_pos", eye);
@@ -5580,6 +5820,7 @@ impl Game {
         self.draw_build_preview();
 
         set_default_camera();
+        self.composite_scene(settings, materials);
 
         // Underwater colour wash (the shaders already fog the geometry).
         if sky.underwater {
@@ -5592,6 +5833,18 @@ impl Game {
             );
         }
 
+        if std::env::var("AETHERIA_ATLASVIEW").is_ok() {
+            draw_texture_ex(
+                &materials.atlas_preview,
+                12.0,
+                260.0,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(256.0, 256.0)),
+                    ..Default::default()
+                },
+            );
+        }
         if std::env::var("AETHERIA_SHADOWVIEW").is_ok() {
             draw_texture_ex(
                 &materials.shadow_target.texture,
@@ -5644,6 +5897,73 @@ impl Game {
         draw_mesh(&quad);
         gl_use_default_material();
         }
+    }
+
+    /// Bright-pass + separable blur + FXAA/grading composite. The scene was
+    /// rendered to `materials.scene_target`; this presents it to the screen.
+    fn composite_scene(&self, settings: &Settings, materials: &Materials) {
+        let sw = screen_width();
+        let sh = screen_height();
+        let bw = (sw * 0.25).max(1.0);
+        let bh = (sh * 0.25).max(1.0);
+        let no_bloom = !settings.bloom || std::env::var("AETHERIA_NOBLOOM").is_ok();
+
+        if !no_bloom {
+            // Bright pass: scene -> bloom_a.
+            let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, bw, bh));
+            cam.render_target = Some(materials.bloom_a.clone());
+            set_camera(&cam);
+            clear_background(BLACK);
+            gl_use_material(&materials.bloom_bright);
+            materials.bloom_bright.set_uniform("u_threshold", 0.88f32);
+            draw_mesh(&screen_quad(bw, bh));
+
+            // Horizontal blur: bloom_a -> bloom_b.
+            let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, bw, bh));
+            cam.render_target = Some(materials.bloom_b.clone());
+            set_camera(&cam);
+            clear_background(BLACK);
+            gl_use_material(&materials.bloom_blur);
+            materials
+                .bloom_blur
+                .set_texture("u_src", materials.bloom_a.texture.clone());
+            materials
+                .bloom_blur
+                .set_uniform("u_texel", vec2(1.0 / bw, 0.0));
+            draw_mesh(&screen_quad(bw, bh));
+
+            // Vertical blur: bloom_b -> bloom_a.
+            let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, bw, bh));
+            cam.render_target = Some(materials.bloom_a.clone());
+            set_camera(&cam);
+            clear_background(BLACK);
+            gl_use_material(&materials.bloom_blur);
+            materials
+                .bloom_blur
+                .set_texture("u_src", materials.bloom_b.texture.clone());
+            materials
+                .bloom_blur
+                .set_uniform("u_texel", vec2(0.0, 1.0 / bh));
+            draw_mesh(&screen_quad(bw, bh));
+        }
+
+        set_default_camera();
+        gl_use_material(&materials.composite);
+        materials
+            .composite
+            .set_texture("u_scene", materials.scene_target.texture.clone());
+        materials
+            .composite
+            .set_texture("u_bloom", materials.bloom_a.texture.clone());
+        materials
+            .composite
+            .set_uniform("u_texel", vec2(1.0 / sw.max(1.0), 1.0 / sh.max(1.0)));
+        materials.composite.set_uniform(
+            "u_bloom_strength",
+            if no_bloom { 0.0f32 } else { 0.20f32 },
+        );
+        draw_mesh(&screen_quad(sw, sh));
+        gl_use_default_material();
     }
 
     fn draw_hud(&self, settings: &Settings, inventory: &Inventory) {
@@ -6738,7 +7058,7 @@ impl Game {
         ) {
             settings.render_distance = distance.round() as i32;
         }
-        sy += 64.0;
+        sy += 56.0;
         self.ui.slider(
             "fog",
             left.x + 18.0,
@@ -6750,7 +7070,7 @@ impl Game {
             0.030,
             3,
         );
-        sy += 64.0;
+        sy += 56.0;
         self.ui.slider(
             "exposure",
             left.x + 18.0,
@@ -6762,7 +7082,7 @@ impl Game {
             1.9,
             2,
         );
-        sy += 72.0;
+        sy += 62.0;
         ui::text_at(
             "Mas distancia = mas chunks visibles y menos FPS.",
             left.x + 18.0,
@@ -6771,7 +7091,7 @@ impl Game {
             ui::TEXT_DIM,
         );
 
-        sy += 34.0;
+        sy += 30.0;
         let mut shadows = settings.shadows;
         if self.ui.toggle(
             Rect::new(left.x + 18.0, sy, sw, 32.0),
@@ -6780,7 +7100,7 @@ impl Game {
         ) {
             settings.shadows = shadows;
         }
-        sy += 44.0;
+        sy += 38.0;
         let mut grass = settings.grass;
         if self.ui.toggle(
             Rect::new(left.x + 18.0, sy, sw, 32.0),
@@ -6789,7 +7109,7 @@ impl Game {
         ) {
             settings.grass = grass;
         }
-        sy += 44.0;
+        sy += 38.0;
         let mut vignette = settings.vignette;
         if self.ui.toggle(
             Rect::new(left.x + 18.0, sy, sw, 32.0),
@@ -6797,6 +7117,15 @@ impl Game {
             &mut vignette,
         ) {
             settings.vignette = vignette;
+        }
+        sy += 38.0;
+        let mut bloom = settings.bloom;
+        if self.ui.toggle(
+            Rect::new(left.x + 18.0, sy, sw, 32.0),
+            "BLOOM Y POSTPROCESO",
+            &mut bloom,
+        ) {
+            settings.bloom = bloom;
         }
 
         let mut ty = right.y + 82.0;
@@ -7139,8 +7468,10 @@ async fn main() {
     macroquad::window::gl_set_drawcall_buffer_capacity(65_000, 700_000);
     println!("AETHERIA build {} starting", GAME_BUILD);
 
-    let texture = Texture2D::from_image(&Image::gen_image_color(1, 1, WHITE));
     let materials = load_materials();
+    // Mesh textures are the atlas itself: macroquad's reserved `Texture`
+    // sampler gives the cutout cards reliable access to it.
+    let texture = materials.atlas_preview.clone();
     let mut settings = Settings::default();
     if std::env::var("AETHERIA_FLAT").is_ok() {
         settings.flat_world = true;

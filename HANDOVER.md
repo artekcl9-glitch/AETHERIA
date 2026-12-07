@@ -8,13 +8,13 @@ razonable.
 
 - Motor: **Rust + macroquad 0.4.16**, shaders GLSL 100 incluidos en el binario.
 - Mundo de densidad `256 × 96 × 256`, chunks de 16³, *marching tetrahedra*.
-- ~9.400 líneas. `src/main.rs` concentra **5.794 líneas**: juego, UI, fluidos,
+- ~9.900 líneas. `src/main.rs` concentra **6.306 líneas**: juego, UI, fluidos,
   herramientas, árboles, cámara y render.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.4.0-visual**.
-- `cargo test --release`: 7 pruebas. Compila sin warnings.
+- Última build visible en pantalla: **BUILD 0.5.0-construccion**.
+- `cargo test --release`: 11 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
 
@@ -25,14 +25,18 @@ razonable.
 - Edición esférica de materia y fluidos (agua y lava) con simulación de altura.
 - Agua + lava → piedra/obsidiana; cascadas y salpicaduras.
 - Árboles de malla talables y plantables.
-- Construcción: Pincel, **Bloque de 1 m**, **Tejado en cuña**, Pared, Piso.
-- Retirada de piezas con clic izquierdo (devuelve materia).
-- Inventario de 10 materias (infinitas), rueda de 6 herramientas, menú de
+- Construcción: Pincel, **Bloque de 1 m**, **Losa de media altura**,
+  **Escalera de 4 peldaños**, **Tejado en cuña**, Pared y Piso.
+- Piezas de caja con **bisel de ~2 cm** en aristas y esquinas.
+- Colisionadores derivados por pieza; cuñas y escaleras usan 4 AABB
+  escalonados, así que se pueden subir.
+- Retirada con clic izquierdo, devolución de materia y **deshacer** con `Z`.
+- Inventario de 10 materias (infinitas), rueda de 8 herramientas, menú de
   ajustes con pestañas, HUD y pantalla de inventario.
 
 ## Lo que falta
 
-### 1. Pipeline visual — primera pasada entregada (build 0.4.0-visual)
+### 1. Pipeline visual — primera pasada entregada (build 0.4, ampliada en 0.5)
 
 Ya implementado:
 
@@ -72,19 +76,42 @@ Lo que aún falta para un salto grande:
 - **LOD y culling**: solo se descartan chunks por distancia; no hay LOD ni
   oclusión. El shadow map duplica los draw calls del terreno.
 
-### 2. Geometría y materiales
+### 2. Geometría y construcción — primera pasada entregada (build 0.5.0)
 
-- La rejilla de densidad es de **1 m**. Subdividir triángulos (lo que se hizo)
-  suaviza la iluminación, pero **no añade detalle de forma**. Para detalle real
-  hay que bajar la resolución del campo, usar *dual contouring* / *surface nets*
-  o superponer mallas de detalle.
-- Las **piezas construidas** son cajas AABB con una cuña. No hay biseles,
-  molduras, vigas, tablones individuales, puertas, ventanas, escaleras ni
-  muebles como objetos.
+Ya implementado:
+
+- **Cajas biseladas**: `push_box` genera 6 caras interiores, 12 chaflanes de
+  arista y 8 triángulos de esquina (~2 cm). Los bloques apilados muestran una
+  ranura y atrapan luz en los bordes.
+- **Losa**: caja de 1×0.5×1 alineada a 0.25 m en vertical.
+- **Escalera**: `PieceShape::Stairs`, malla de 4 peldaños con peldaños,
+  contrahuellas y laterales.
+- **Cuña de tejado**: `PieceShape::Wedge`, prisma triangular orientable con `R`.
+- **Colisión transitables**: `colliders_for` convierte cajas en 1 AABB y
+  cuñas/escaleras en 4 AABB escalonados; el step-up del jugador sube los
+  0.25 m de cada peldaño.
+- **Colliders derivados**: `rebuild_colliders` reconstruye la lista desde
+  `structures`; ya no hay índices paralelos frágiles.
+- **Deshacer**: pila LIFO de `Placed`/`Removed` con `Z`.
+
+Lo que aún falta:
+
+- La rejilla de densidad sigue siendo de **1 m**. Subdividir triángulos no
+  añade detalle de forma; para eso hace falta bajar la resolución del campo,
+  *dual contouring* / *surface nets* o mallas de detalle superpuestas.
+- **Puertas, ventanas, vigas, postes, barandillas, muebles** y adornos como
+  objetos reales. Ahora solo hay cajas, losas, escaleras y cuñas.
+- **Ángulos libres**: las piezas solo giran en pasos de 90°; no hay rampas a
+  30°/45° arbitrarios ni tejados con pendiente configurable.
+- **Copiar/pegar, simetría, planos y rehacer**. Solo hay deshacer.
+- La colisión de la cuña es una aproximación de 4 escalones; visualmente es
+  lisa, pero el jugador nota los peldaños.
 - Las **normales entre chunks** pueden no coincidir del todo; conviene revisar
   costuras.
-- Los **árboles** son mallas aparte, no forman parte del campo de densidad: no
-  se pueden excavar ni integrar con el terreno.
+- Los **árboles** siguen siendo mallas aparte, no forman parte del campo de
+  densidad: no se pueden excavar ni integrar con el terreno.
+- No hay **integridad estructural** ni piezas que se caigan; no hace falta para
+  el estilo actual, pero limita casas muy voladas.
 
 ### 3. Jugabilidad
 
@@ -108,15 +135,14 @@ Lo que aún falta para un salto grande:
 
 ### 5. Deuda técnica
 
-- `src/main.rs` es un **monolito** de 5.794 líneas. Cualquier cambio visual
+- `src/main.rs` es un **monolito** de 6.306 líneas. Cualquier cambio visual
   obliga a tocar render, UI y juego a la vez. Primer paso recomendado: separar
   en módulos (`render/`, `game/`, `build/`, `ui/`, `audio/`).
 - El **mallado corre en el hilo principal**; solo la generación inicial usa un
   hilo. Con más detalle esto será el cuello de botella.
 - No hay ECS ni sistema de escenas.
 - No hay CI, pruebas visuales ni benchmarking.
-- Acoplamiento frágil: `structures` y `world.build_boxes` se mantienen en
-  paralelo por índice; si se añade otra fuente de colliders hay que revisarlo.
+- `world.build_boxes` se reconstruye desde `structures`; si se añade otra fuente de colliders (mobs, puertas dinámicas) hay que integrarla en `rebuild_colliders`.
 - El render usa un presupuesto alto de draw calls
   (`gl_set_drawcall_buffer_capacity(65_000, 700_000)`).
 - El **shadow map duplica los draw calls** del terreno y la hierba se
@@ -202,6 +228,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_FLOOD=1` inunda una zona para probar el agua.
 - `AETHERIA_TREETEST=1` planta un árbol de prueba.
 - `AETHERIA_BUILD=1` coloca pared, piso y tejado de prueba.
+- `AETHERIA_SHAPE=1` coloca una fila de bloque, losa, escalera, cuña y una escalera transitable.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

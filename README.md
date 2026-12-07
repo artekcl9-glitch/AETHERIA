@@ -6,7 +6,7 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 
 El terreno sigue siendo orgánico, pero para **construir casas** hay herramientas de bloque de 1 m, tejado inclinado y paredes/pisos rectos, con madera de tablones y uniones limpias.
 
-La build **0.4.0-visual** añade un pipeline visual completo sin assets externos: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica. Todo se puede desactivar en **Ajustes → Gráficos** si hace falta rendimiento.
+La build **0.5.0-construccion** añade geometría y construcción: piezas con **bordes biselados**, **losas** de media altura, **escaleras transitables**, rampas con **colisión escalonada**, colisionadores derivados de cada pieza y **deshacer** con `Z`. Todo ello sobre el pipeline visual de la 0.4: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica.
 
 ![Vista del mundo natural](docs/mundo-dia.png)
 
@@ -19,7 +19,9 @@ La build **0.4.0-visual** añade un pipeline visual completo sin assets externos
 - Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
-- **Construcción precisa**: **Bloque** (`B`) coloca cubos de 1 m alineados a una rejilla de medio metro; **Tejado** (`T`) coloca una cuña inclinada que se gira con `R` para hacer tejados a dos aguas, rampas y escaleras. **Pared** y **Piso** siguen disponibles para piezas grandes de 4 m. Clic izquierdo retira una pieza y devuelve su materia.
+- **Construcción precisa**: **Bloque** (`B`) coloca cubos de 1 m alineados a una rejilla de medio metro; **Losa** (`L`) coloca una pieza de media altura para techos, escalones y aleros; **Escalera** (`K`) coloca una escalera de cuatro peldaños que se orienta con `R`; **Tejado** (`T`) coloca una cuña inclinada para tejados a dos aguas y rampas. **Pared** y **Piso** siguen disponibles para piezas grandes de 4 m. Clic izquierdo retira una pieza y devuelve su materia; `Z` deshace el último cambio.
+- **Bordes biselados**: cada pieza de caja tiene un chaflán de ~2 cm que separa visualmente los bloques y atrapa la luz. Ya no son cubos perfectos de plástico.
+- **Colisión real de construcción**: las escaleras y las cuñas generan varios colisionadores AABB escalonados, así que el jugador puede **subir escaleras y rampas** con el step-up existente. Los colisionadores se derivan de las piezas (ya no hay listas paralelas frágiles).
 - **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Bloque**, **Tejado**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia sección. Usan la materia seleccionada, tienen vista previa y colisión.
 - **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
 - **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes.
@@ -35,10 +37,10 @@ La build **0.4.0-visual** añade un pipeline visual completo sin assets externos
 - **Madera de tablones**: las piezas de madera usan el tile de tablones del atlas más un patrón de tablas, juntas y veta por tabla. No hay texturas externas: todo se genera en código.
 - **Pincel restringido**: Madera y Hojas no se colocan con el pincel esférico (quedaban como bolas raras). Se construyen con Bloque/Tejado/Pared/Piso o se plantan como árbol.
 - **Agua sin mosaico**: las ondulaciones usan ruido continuo, no una rejilla de hashes; las láminas grandes ya no muestran cuadros.
-- **Rueda de herramientas** (`G`): menú circular de 6 sectores con Pincel, Bloque, Tejado, Pared, Piso y Arbol. Las cubetas de agua/lava quedan solo en el inventario.
+- **Rueda de herramientas** (`G`): menú circular de 8 sectores con Pincel, Bloque, Losa, Escalera, Tejado, Pared, Piso y Arbol. Las cubetas de agua/lava quedan solo en el inventario.
 - **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
-- **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, más la sección de herramientas **Pincel / Bloque / Tejado / Pared / Piso / Arbol / Cubeta de agua / Cubeta de lava**, con tarjetas y contadores.
+- **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, más la sección de herramientas **Pincel / Bloque / Losa / Escalera / Tejado / Pared / Piso / Arbol / Cubeta de agua / Cubeta de lava**, en tarjetas 5×2 con contadores.
 - **Menú de ajustes** (`Tab` / `Esc`): panel con pestañas **MUNDO**, **GRAFICOS** y **JUEGO**, secciones, tarjetas y controles agrupados. En Gráficos están los interruptores de **SOMBRAS DIRECCIONALES**, **HIERBA Y MATORRALES** y **VIÑETA CINEMATICA**.
 - **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. Por ahora el juego arranca en **primera persona**; `F5` activa la tercera persona con el avatar.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
@@ -46,7 +48,9 @@ La build **0.4.0-visual** añade un pipeline visual completo sin assets externos
 - **Efectos de agua**: olas y espuma en la superficie, salpicaduras al entrar o nadar, y cortinas de gotas mientras un hueco se está inundando.
 - Interfaz en español, con hotbar, brújula de estado, mensajes y modo depuración (`F3`).
 
-![Casa de madera construida con bloques y tejado](docs/casa.png)
+![Casa de madera construida con bloques biselados y tejado](docs/casa.png)
+
+![Bloque biselado, losa, escalera, tejado y rampa](docs/formas.png)
 
 ![Piezas rectas: paredes y pisos](docs/piezas.png)
 
@@ -119,10 +123,13 @@ cargo build --release
 | Excavar / talar arboles / retirar una pieza construida | Clic izquierdo |
 | Colocar materia / pieza / verter fluido / plantar arbol | Clic derecho |
 | Herramienta Bloque (cubo de 1 m) | `B` |
+| Herramienta Losa (media altura) | `L` |
+| Herramienta Escalera (cuatro peldaños) | `K` |
 | Herramienta Tejado (cuña inclinada) | `T` |
 | Herramienta Pincel (esfera de materia) | `V` |
-| Rueda de herramientas (Pincel / Bloque / Tejado / Pared / Piso / Arbol) | `G` |
-| Rotar la pieza 90° / orientar la pendiente | `R` |
+| Rueda de herramientas (Pincel / Bloque / Losa / Escalera / Tejado / Pared / Piso / Arbol) | `G` |
+| Rotar la pieza 90° / orientar escalera o pendiente | `R` |
+| Deshacer el último cambio de construcción | `Z` |
 | Elegir espacio del inventario | `1`…`9` y `0` (décimo) |
 | Abrir/cerrar inventario | `E` |
 | Cambiar de espacio | Rueda del ratón |
@@ -162,7 +169,7 @@ voxel-realms/
 - Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar se hace una búsqueda local en 3D: si el hueco nuevo conecta por aire con una columna inundada, esa columna pasa a ser agua, se reconstruye la malla de agua y cae una cortina de gotas hasta el fondo. Si no hay conexión real, no aparece nada.
 - La malla de agua solo cubre columnas con agua (más una falda de 4 m bajo las playas, oculta por el terreno y recortada en las columnas editadas). Así la orilla se ve suave y los agujeros secos quedan completamente secos.
 - El **modo plano** (opcional en Ajustes → Mundo) rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y el relieve natural se desactivan; los árboles se colocan como mallas sobre la llanura.
-- Las **piezas rectas** son cajas finas con giro de 90°. Se mallan con 6 caras y su collider se mantiene alineado a los ejes (AABB), por eso las paredes bloquean y los pisos sostienen al jugador sin simulación extra.
+- Las **piezas de caja** se mallan con caras interiores y un **chaflán de ~2 cm** en las 12 aristas y 8 esquinas. El bisel atrapa la luz, separa bloques apilados y evita el aspecto de cubo perfecto; el collider sigue siendo AABB.
 - El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
 - El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
 - La **lava de cubeta** reutiliza la simulación de fluidos con parámetros de viscosidad: menos iteraciones, menor caudal, mayor profundidad mínima y borde más opaco. Se dibuja con su material procedural incandescente.
@@ -176,16 +183,20 @@ voxel-realms/
 - La sombra direccional se renderiza en `shadow_pass.vert/.frag` a un `RenderTarget` de 2048². La profundidad se empaqueta en RGBA8 para poder muestrearla como textura normal (más portable que un depth attachment); `terrain.frag` la compara con PCF 3×3.
 - El AO de `mesher.rs` (`vertex_ao`) hace 5 sondeos de densidad por vértice y se hornea en el canal alfa del color.
 - Los troncos usan cilindros de 14 lados y el follaje elipsoides de 12×20.
-- La **rueda** de herramientas es un menú radial de 6 sectores (Pincel, Bloque, Tejado, Pared, Piso, Arbol); el ratón elige la herramienta y `G`/`Esc` lo cierran.
-- Los bloques se alinean a una rejilla de 0.5 m y se dibujan con un 0.2% de solape para ocultar las caras internas y evitar el *z-fighting* entre bloques apilados.
-- El tejado es un prisma triangular (`PieceShape::Wedge`) con colisión AABB; `R` lo gira en pasos de 90° para formar tejados a dos aguas y rampas.
+- La **rueda** de herramientas es un menú radial de 8 sectores (Pincel, Bloque, Losa, Escalera, Tejado, Pared, Piso, Arbol); el ratón elige la herramienta y `G`/`Esc` lo cierran.
+- Los bloques se alinean a una rejilla de 0.5 m. El solape de 0.2% oculta las caras internas y el bisel añade una ranura visible entre piezas.
+- La **losa** es una caja de 1×0.5×1 que se alinea a 0.25 m en vertical, pensada para techos, aleros y escalones.
+- La **escalera** es un bloque de 1 m con cuatro peldaños de 0.25 m (`PieceShape::Stairs`). Su malla se genera con peldaños, contrahuellas y laterales; `R` la orienta.
+- La **cuña de tejado** (`PieceShape::Wedge`) es un prisma triangular. `R` la gira en pasos de 90° para tejados a dos aguas y rampas.
+- **Colisionadores derivados**: `colliders_for` convierte cajas en un AABB, y cuñas/escaleras en 4 cajas escalonadas. Así el jugador sube rampas y escaleras con el step-up existente. `rebuild_colliders` reconstruye la lista desde `structures`, sin índices paralelos.
+- **Deshacer** (`Z`): pila LIFO de acciones `Placed`/`Removed`; restaura o retira la última pieza y reconstruye malla, sombras y colisionadores.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
-- La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"` y `AETHERIA_TIME=h`.
+- La captura de pantalla para pruebas se puede activar con variables de entorno: `AETHERIA_SCREENSHOT=ruta.png`, `AETHERIA_FRAMES=N`, `AETHERIA_MENU=1`, `AETHERIA_INV=1`, `AETHERIA_WHEEL=1`, `AETHERIA_THIRD=1`, `AETHERIA_FLUIDS=1`, `AETHERIA_CAM="x,y,z,yaw,pitch"`, `AETHERIA_TIME=h`, `AETHERIA_SHAPE=1`, `AETHERIA_FLAT=1`, `AETHERIA_NOSHADOW=1`.
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.4.0-visual`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.5.0-construccion`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -213,7 +224,9 @@ actual antes de abrirlo.
 - Pincel bloqueado para Madera/Hojas comprobado en la lógica de colocación.
 - Mallado del terreno y árboles con el aumento de polígonos compilado y validado en capturas.
 - Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **natural por defecto**; marca **INVERTIR X/Y** si prefieres invertir ambos ejes.
-- `cargo test --release`: 7 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón y tres de agua).
+- `cargo test --release`: 11 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón, tres de agua y cuatro de construcción: colisionadores de escalera/cuña, rotación y subida real de una escalera).
+- **Construcción 0.5**: bisel de cajas comprobado en captura; losa de media altura, escalera de 4 peldaños, cuña de tejado y rampa revisadas; deshacer con `Z` y retirada con clic izquierdo.
+- La escalera se sube de verdad: el test `player_climbs_a_stair_block` simula 120 frames de avance y comprueba que el jugador gana altura sin teletransportarse.
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
 - Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.
 - **Pipeline visual 0.4** comprobado en capturas: atlas procedural visible en hierba, arena, piedra y madera; sombras de árboles y casa sobre el terreno; hierba con viento; viñeta; y los tres interruptores de Gráficos funcionando.

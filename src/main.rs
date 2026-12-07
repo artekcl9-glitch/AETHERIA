@@ -31,7 +31,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.4.0-visual";
+const GAME_BUILD: &str = "0.5.0-construccion";
 
 fn window_conf() -> Conf {
     Conf {
@@ -861,6 +861,8 @@ struct Waterfall {
 enum BuildTool {
     Sphere,
     Block,
+    Slab,
+    Stairs,
     Roof,
     Wall,
     Floor,
@@ -874,6 +876,8 @@ impl BuildTool {
         match self {
             BuildTool::Sphere => "Pincel",
             BuildTool::Block => "Bloque",
+            BuildTool::Slab => "Losa",
+            BuildTool::Stairs => "Escalera",
             BuildTool::Roof => "Tejado",
             BuildTool::Wall => "Pared",
             BuildTool::Floor => "Piso",
@@ -1362,6 +1366,14 @@ enum PieceShape {
     Box,
     /// Triangular prism used for roofs and ramps.
     Wedge,
+    /// Four-step block, used for stairs.
+    Stairs,
+}
+
+#[derive(Clone, Copy)]
+enum EditAction {
+    Placed,
+    Removed(Structure),
 }
 
 #[inline]
@@ -1428,82 +1440,134 @@ fn push_box(
     yaw: f32,
     substance: Substance,
 ) {
-    let mat = piece_material(substance);
-    let color_for = |shade: f32| piece_color(substance, shade);
-    let p = |sx: f32, sy: f32, sz: f32| {
-        center + rotate_y(vec3(sx * half.x, sy * half.y, sz * half.z), yaw)
-    };
-    let n = |nx: f32, ny: f32, nz: f32| rotate_y(vec3(nx, ny, nz), yaw);
-    let faces: [([Vec3; 4], Vec3); 6] = [
-        (
-            [
-                p(-1.0, -1.0, -1.0),
-                p(1.0, -1.0, -1.0),
-                p(1.0, 1.0, -1.0),
-                p(-1.0, 1.0, -1.0),
-            ],
-            n(0.0, 0.0, -1.0),
-        ),
-        (
-            [
-                p(-1.0, -1.0, 1.0),
-                p(-1.0, 1.0, 1.0),
-                p(1.0, 1.0, 1.0),
-                p(1.0, -1.0, 1.0),
-            ],
-            n(0.0, 0.0, 1.0),
-        ),
-        (
-            [
-                p(-1.0, -1.0, -1.0),
-                p(-1.0, 1.0, -1.0),
-                p(-1.0, 1.0, 1.0),
-                p(-1.0, -1.0, 1.0),
-            ],
-            n(-1.0, 0.0, 0.0),
-        ),
-        (
-            [
-                p(1.0, -1.0, -1.0),
-                p(1.0, -1.0, 1.0),
-                p(1.0, 1.0, 1.0),
-                p(1.0, 1.0, -1.0),
-            ],
-            n(1.0, 0.0, 0.0),
-        ),
-        (
-            [
-                p(-1.0, -1.0, -1.0),
-                p(1.0, -1.0, -1.0),
-                p(1.0, -1.0, 1.0),
-                p(-1.0, -1.0, 1.0),
-            ],
-            n(0.0, -1.0, 0.0),
-        ),
-        (
-            [
-                p(-1.0, 1.0, -1.0),
-                p(-1.0, 1.0, 1.0),
-                p(1.0, 1.0, 1.0),
-                p(1.0, 1.0, -1.0),
-            ],
-            n(0.0, 1.0, 0.0),
-        ),
+    // Chamfered edges: 2 cm of bevel catch the light and make stacked blocks
+    // read as crafted pieces instead of perfect Lego cubes. Thin pieces get a
+    // smaller effective bevel because the inset is clamped per axis.
+    let bevel = 0.018f32;
+    let insets = [
+        (bevel / half.x).clamp(0.0, 0.42),
+        (bevel / half.y).clamp(0.0, 0.42),
+        (bevel / half.z).clamp(0.0, 0.42),
     ];
-    for (q, normal) in faces {
-        // Gentle per-face shading. The shader already lights the normals, this
-        // just stops flat cubes from reading as a single plastic colour.
-        let shade = if normal.y > 0.5 {
-            1.04
-        } else if normal.y < -0.5 {
-            0.80
-        } else {
-            0.96
+    let mat = piece_material(substance);
+    let p = |c: [f32; 3]| {
+        center + rotate_y(
+            vec3(c[0] * half.x, c[1] * half.y, c[2] * half.z),
+            yaw,
+        )
+    };
+    let n = |c: [f32; 3]| rotate_y(vec3(c[0], c[1], c[2]).normalize_or_zero(), yaw);
+
+    // Six inset faces.
+    for axis in 0..3usize {
+        let (a1, a2) = match axis {
+            0 => (1, 2),
+            1 => (0, 2),
+            _ => (0, 1),
         };
-        add_quad(vertices, indices, q, normal, color_for(shade), mat);
+        let u1 = 1.0 - insets[a1];
+        let u2 = 1.0 - insets[a2];
+        for sign in [-1.0f32, 1.0] {
+            let mut q = [Vec3::ZERO; 4];
+            for (k, (s1, s2)) in
+                [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+                    .iter()
+                    .enumerate()
+            {
+                let mut c = [0.0f32; 3];
+                c[axis] = sign;
+                c[a1] = s1 * u1;
+                c[a2] = s2 * u2;
+                q[k] = p(c);
+            }
+            let mut nc = [0.0f32; 3];
+            nc[axis] = sign;
+            let shade = if axis == 1 {
+                if sign > 0.0 { 1.04 } else { 0.80 }
+            } else {
+                0.96
+            };
+            add_quad(
+                vertices,
+                indices,
+                q,
+                n(nc),
+                piece_color(substance, shade),
+                mat,
+            );
+        }
+    }
+
+    // Twelve edge chamfers.
+    for (a, b) in [(0usize, 1usize), (0, 2), (1, 2)] {
+        let c = 3 - a - b;
+        let ua = 1.0 - insets[a];
+        let ub = 1.0 - insets[b];
+        let uc = 1.0 - insets[c];
+        for sa in [-1.0f32, 1.0] {
+            for sb in [-1.0f32, 1.0] {
+                let a_minus = {
+                    let mut v = [0.0f32; 3];
+                    v[a] = sa;
+                    v[b] = sb * ub;
+                    v[c] = -uc;
+                    p(v)
+                };
+                let a_plus = {
+                    let mut v = [0.0f32; 3];
+                    v[a] = sa;
+                    v[b] = sb * ub;
+                    v[c] = uc;
+                    p(v)
+                };
+                let b_minus = {
+                    let mut v = [0.0f32; 3];
+                    v[a] = sa * ua;
+                    v[b] = sb;
+                    v[c] = -uc;
+                    p(v)
+                };
+                let b_plus = {
+                    let mut v = [0.0f32; 3];
+                    v[a] = sa * ua;
+                    v[b] = sb;
+                    v[c] = uc;
+                    p(v)
+                };
+                let mut nc = [0.0f32; 3];
+                nc[a] = sa;
+                nc[b] = sb;
+                add_quad(
+                    vertices,
+                    indices,
+                    [a_minus, a_plus, b_plus, b_minus],
+                    n(nc),
+                    piece_color(substance, 0.90),
+                    mat,
+                );
+            }
+        }
+    }
+
+    // Eight corner triangles.
+    for sx in [-1.0f32, 1.0] {
+        for sy in [-1.0f32, 1.0] {
+            for sz in [-1.0f32, 1.0] {
+                let px = p([sx, sy * (1.0 - insets[1]), sz * (1.0 - insets[2])]);
+                let py = p([sx * (1.0 - insets[0]), sy, sz * (1.0 - insets[2])]);
+                let pz = p([sx * (1.0 - insets[0]), sy * (1.0 - insets[1]), sz]);
+                add_tri(
+                    vertices,
+                    indices,
+                    [px, py, pz],
+                    n([sx, sy, sz]),
+                    piece_color(substance, 0.86),
+                    mat,
+                );
+            }
+        }
     }
 }
-
 fn add_tri(
     vertices: &mut Vec<Vertex>,
     indices: &mut Vec<u16>,
@@ -1600,6 +1664,173 @@ fn push_wedge(
         piece_color(substance, 0.94),
         mat,
     );
+}
+
+/// Four-step stair block ascending toward +Z. The collision boxes in
+/// `colliders_for` mirror these steps so the player can actually walk up.
+fn push_stairs(
+    vertices: &mut Vec<Vertex>,
+    indices: &mut Vec<u16>,
+    center: Vec3,
+    half: Vec3,
+    yaw: f32,
+    substance: Substance,
+) {
+    let mat = piece_material(substance);
+    let p = |c: [f32; 3]| {
+        center + rotate_y(
+            vec3(c[0] * half.x, c[1] * half.y, c[2] * half.z),
+            yaw,
+        )
+    };
+    let n = |c: [f32; 3]| rotate_y(vec3(c[0], c[1], c[2]).normalize_or_zero(), yaw);
+    let steps = 4usize;
+    let step = 2.0f32 / steps as f32;
+
+    add_quad(
+        vertices,
+        indices,
+        [
+            p([-1.0, -1.0, -1.0]),
+            p([1.0, -1.0, -1.0]),
+            p([1.0, -1.0, 1.0]),
+            p([-1.0, -1.0, 1.0]),
+        ],
+        n([0.0, -1.0, 0.0]),
+        piece_color(substance, 0.80),
+        mat,
+    );
+
+    let mut prev_top = -1.0f32;
+    for i in 0..steps {
+        let z0 = -1.0 + i as f32 * step;
+        let z1 = z0 + step;
+        let top = -1.0 + (i as f32 + 1.0) * step;
+        // Tread.
+        add_quad(
+            vertices,
+            indices,
+            [
+                p([-1.0, top, z0]),
+                p([1.0, top, z0]),
+                p([1.0, top, z1]),
+                p([-1.0, top, z1]),
+            ],
+            n([0.0, 1.0, 0.0]),
+            piece_color(substance, 1.04),
+            mat,
+        );
+        // Riser (faces the lower side).
+        add_quad(
+            vertices,
+            indices,
+            [
+                p([-1.0, prev_top, z0]),
+                p([1.0, prev_top, z0]),
+                p([1.0, top, z0]),
+                p([-1.0, top, z0]),
+            ],
+            n([0.0, 0.0, -1.0]),
+            piece_color(substance, 0.90),
+            mat,
+        );
+        // Side profile, one rectangle per step (no overlaps).
+        add_quad(
+            vertices,
+            indices,
+            [
+                p([-1.0, -1.0, z0]),
+                p([-1.0, top, z0]),
+                p([-1.0, top, z1]),
+                p([-1.0, -1.0, z1]),
+            ],
+            n([-1.0, 0.0, 0.0]),
+            piece_color(substance, 0.92),
+            mat,
+        );
+        add_quad(
+            vertices,
+            indices,
+            [
+                p([1.0, -1.0, z0]),
+                p([1.0, -1.0, z1]),
+                p([1.0, top, z1]),
+                p([1.0, top, z0]),
+            ],
+            n([1.0, 0.0, 0.0]),
+            piece_color(substance, 0.95),
+            mat,
+        );
+        prev_top = top;
+    }
+
+    // Front end of the staircase.
+    add_quad(
+        vertices,
+        indices,
+        [
+            p([-1.0, -1.0, 1.0]),
+            p([-1.0, 1.0, 1.0]),
+            p([1.0, 1.0, 1.0]),
+            p([1.0, -1.0, 1.0]),
+        ],
+        n([0.0, 0.0, 1.0]),
+        piece_color(substance, 0.96),
+        mat,
+    );
+}
+
+/// Collision boxes derived from a built piece. Wedges and stairs become a
+/// short flight of AABB steps so the player can walk up them with the existing
+/// step-up collision instead of hitting a solid 1 m cube.
+fn colliders_for(s: &Structure) -> Vec<world::BuildBox> {
+    let quarter = (s.yaw / std::f32::consts::FRAC_PI_2).round() as i32;
+    let swap = quarter.rem_euclid(2) == 1;
+    let aabb_half =
+        |local: Vec3| if swap { vec3(local.z, local.y, local.x) } else { local };
+
+    match s.shape {
+        PieceShape::Box => vec![world::BuildBox {
+            center: s.center,
+            half: aabb_half(s.half),
+        }],
+        PieceShape::Wedge => {
+            let steps = 4usize;
+            let step_z = 2.0 * s.half.z / steps as f32;
+            let mut out = Vec::with_capacity(steps);
+            for i in 0..steps {
+                let t = i as f32 / steps as f32;
+                let top = s.half.y * (1.0 - 2.0 * t);
+                let bottom = -s.half.y;
+                let cy = (top + bottom) * 0.5;
+                let hy = (top - bottom) * 0.5;
+                let cz = -s.half.z + (i as f32 + 0.5) * step_z;
+                out.push(world::BuildBox {
+                    center: s.center + rotate_y(vec3(0.0, cy, cz), s.yaw),
+                    half: aabb_half(vec3(s.half.x, hy, step_z * 0.5)),
+                });
+            }
+            out
+        }
+        PieceShape::Stairs => {
+            let steps = 4usize;
+            let step_z = 2.0 * s.half.z / steps as f32;
+            let step_h = 2.0 * s.half.y / steps as f32;
+            let mut out = Vec::with_capacity(steps);
+            for i in 0..steps {
+                let top = -s.half.y + (i as f32 + 1.0) * step_h;
+                let bottom = -s.half.y;
+                let cy = (top + bottom) * 0.5;
+                let hy = (top - bottom) * 0.5;
+                let cz = -s.half.z + (i as f32 + 0.5) * step_z;
+                out.push(world::BuildBox {
+                    center: s.center + rotate_y(vec3(0.0, cy, cz), s.yaw),
+                    half: aabb_half(vec3(s.half.x, hy, step_z * 0.5)),
+                });
+            }
+            out
+        }
+    }
 }
 
 /// Add a smooth ellipsoid to a mesh (avatar body and tree foliage).
@@ -2046,6 +2277,7 @@ struct Game {
     build_tool: BuildTool,
     piece_rotation: i32,
     structures: Vec<Structure>,
+    history: Vec<EditAction>,
     structure_mesh: Mesh,
     shadow_mesh: Mesh,
     grass_mesh: Mesh,
@@ -2159,6 +2391,7 @@ impl Game {
             build_tool: BuildTool::Block,
             piece_rotation: 0,
             structures: Vec::new(),
+            history: Vec::new(),
             structure_mesh: Mesh {
                 vertices: Vec::new(),
                 indices: Vec::new(),
@@ -2228,6 +2461,8 @@ impl Game {
         let tools = [
             BuildTool::Sphere,
             BuildTool::Block,
+            BuildTool::Slab,
+            BuildTool::Stairs,
             BuildTool::Roof,
             BuildTool::Wall,
             BuildTool::Floor,
@@ -2296,6 +2531,8 @@ impl Game {
             let label = match tools[k] {
                 BuildTool::Sphere => "Pincel",
                 BuildTool::Block => "Bloque",
+                BuildTool::Slab => "Losa",
+                BuildTool::Stairs => "Escalera",
                 BuildTool::Roof => "Tejado",
                 BuildTool::Wall => "Pared",
                 BuildTool::Floor => "Piso",
@@ -2354,6 +2591,34 @@ impl Game {
                         1.0,
                         Color::new(0.48, 0.38, 0.26, 1.0),
                     );
+                }
+                BuildTool::Slab => {
+                    draw_rectangle(
+                        icon_c.x - 12.0,
+                        icon_c.y - 4.0,
+                        24.0,
+                        9.0,
+                        Color::new(0.74, 0.62, 0.44, 1.0),
+                    );
+                    draw_rectangle(
+                        icon_c.x - 12.0,
+                        icon_c.y - 4.0,
+                        24.0,
+                        3.0,
+                        Color::new(0.88, 0.76, 0.56, 1.0),
+                    );
+                }
+                BuildTool::Stairs => {
+                    for (i, w) in [8.0f32, 16.0, 24.0].iter().enumerate() {
+                        let h = 5.0;
+                        draw_rectangle(
+                            icon_c.x - w * 0.5,
+                            icon_c.y + 8.0 - (i as f32 + 1.0) * h,
+                            *w,
+                            h,
+                            Color::new(0.74, 0.62, 0.44, 1.0),
+                        );
+                    }
                 }
                 BuildTool::Roof => {
                     draw_triangle(
@@ -2519,6 +2784,27 @@ impl Game {
                     vec3(0.5, 0.5, 0.5),
                     0.0,
                     PieceShape::Box,
+                ))
+            }
+            BuildTool::Slab => {
+                let p = hit.point + hit.normal * 0.25;
+                let snap_xz = |v: f32| (v * 2.0).round() * 0.5;
+                let snap_y = |v: f32| (v * 4.0).round() * 0.25;
+                Some((
+                    vec3(snap_xz(p.x), snap_y(p.y), snap_xz(p.z)),
+                    vec3(0.5, 0.25, 0.5),
+                    0.0,
+                    PieceShape::Box,
+                ))
+            }
+            BuildTool::Stairs => {
+                let p = hit.point + hit.normal * 0.5;
+                let snap = |v: f32| (v * 2.0).round() * 0.5;
+                Some((
+                    vec3(snap(p.x), snap(p.y), snap(p.z)),
+                    vec3(0.5, 0.5, 0.5),
+                    yaw,
+                    PieceShape::Stairs,
                 ))
             }
             BuildTool::Roof => {
@@ -2776,6 +3062,14 @@ impl Game {
                     s.yaw,
                     s.substance,
                 ),
+                PieceShape::Stairs => push_stairs(
+                    &mut vertices,
+                    &mut indices,
+                    s.center,
+                    half,
+                    s.yaw,
+                    s.substance,
+                ),
             }
         }
         self.structure_mesh = Mesh {
@@ -2784,6 +3078,14 @@ impl Game {
             texture: Some(self.texture.clone()),
         };
         self.rebuild_shadows();
+        self.rebuild_colliders();
+    }
+
+    fn rebuild_colliders(&mut self) {
+        self.world.build_boxes.clear();
+        for s in &self.structures {
+            self.world.build_boxes.extend(colliders_for(s));
+        }
     }
 
     fn place_piece(&mut self, hit: &world::RayHit, inventory: &mut Inventory) {
@@ -2801,16 +3103,10 @@ impl Game {
                 substance: stack.substance,
                 shape,
             });
-            // Rotations are multiples of 90°, so the collider stays axis-aligned.
-            let aabb_half = if self.piece_rotation % 2 == 0 {
-                half
-            } else {
-                vec3(half.z, half.y, half.x)
-            };
-            self.world.build_boxes.push(world::BuildBox {
-                center,
-                half: aabb_half,
-            });
+            self.history.push(EditAction::Placed);
+            if self.history.len() > 96 {
+                self.history.remove(0);
+            }
             self.rebuild_structures();
             inventory.consume_selected();
             let msg = if self.build_tool == BuildTool::Block {
@@ -3392,6 +3688,55 @@ impl Game {
             self.piece_rotation = 0;
             self.notify("Piezas de prueba colocadas");
         }
+        // Validation helper: showcase the new piece shapes in a row.
+        if std::env::var("AETHERIA_SHAPE").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let base = p + f * 8.0;
+            let ground = self.world.surface_height(base.x, base.z).round();
+            let mk = |point: Vec3| world::RayHit {
+                point,
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            let place = |this: &mut Self,
+                         inventory: &mut Inventory,
+                         tool: BuildTool,
+                         rot: i32,
+                         dx: f32,
+                         dz: f32,
+                         level: i32| {
+                inventory.select(6);
+                this.build_tool = tool;
+                this.piece_rotation = rot;
+                this.place_piece(
+                    &mk(vec3(base.x + dx, ground + level as f32, base.z + dz)),
+                    inventory,
+                );
+            };
+            place(self, inventory, BuildTool::Block, 0, -3.4, 0.0, 0);
+            place(self, inventory, BuildTool::Slab, 0, -1.7, 0.0, 0);
+            place(self, inventory, BuildTool::Stairs, 0, 0.0, 0.0, 0);
+            place(self, inventory, BuildTool::Stairs, 1, 1.7, 0.0, 0);
+            place(self, inventory, BuildTool::Roof, 0, 3.4, 0.0, 0);
+            // A four-piece climbable flight.
+            for i in 0..4 {
+                place(
+                    self,
+                    inventory,
+                    BuildTool::Stairs,
+                    2,
+                    -3.0,
+                    -2.0 - i as f32,
+                    i,
+                );
+            }
+            self.build_tool = BuildTool::Block;
+            self.piece_rotation = 0;
+            self.notify("Formas de prueba colocadas");
+        }
         // Validation helper: build a small wooden house out of 1 m blocks.
         if std::env::var("AETHERIA_HOUSE").is_ok() && self.frame == 8 {
             // Fixed relative to the world spawn so the camera can be moved
@@ -3739,6 +4084,32 @@ impl Game {
             self.build_tool = BuildTool::Roof;
             self.notify("Herramienta: Tejado (R orienta la pendiente)");
         }
+        if is_key_pressed(KeyCode::L) {
+            self.build_tool = BuildTool::Slab;
+            self.notify("Herramienta: Losa (media altura)");
+        }
+        if is_key_pressed(KeyCode::K) {
+            self.build_tool = BuildTool::Stairs;
+            self.notify("Herramienta: Escalera (R orienta)");
+        }
+        if is_key_pressed(KeyCode::Z) {
+            match self.history.pop() {
+                Some(EditAction::Placed) => {
+                    if self.structures.pop().is_some() {
+                        self.rebuild_structures();
+                        self.notify("Deshacer: pieza retirada");
+                        self.action_cooldown = 0.12;
+                    }
+                }
+                Some(EditAction::Removed(structure)) => {
+                    self.structures.push(structure);
+                    self.rebuild_structures();
+                    self.notify("Deshacer: pieza restaurada");
+                    self.action_cooldown = 0.12;
+                }
+                None => self.notify("Nada que deshacer"),
+            }
+        }
 
         let yaw = self.player.yaw;
         let forward = vec3(yaw.sin(), 0.0, -yaw.cos());
@@ -3819,10 +4190,9 @@ impl Game {
                     .unwrap_or(false);
                 if !terrain_blocked {
                     let removed = self.structures.remove(si);
-                    // Structures and their colliders are pushed together, so
-                    // the index matches while both lists are untouched.
-                    if si < self.world.build_boxes.len() {
-                        self.world.build_boxes.remove(si);
+                    self.history.push(EditAction::Removed(removed));
+                    if self.history.len() > 96 {
+                        self.history.remove(0);
                     }
                     self.rebuild_structures();
                     inventory.add(removed.substance, 1);
@@ -3935,6 +4305,8 @@ impl Game {
                         }
                     }
                     BuildTool::Block
+                    | BuildTool::Slab
+                    | BuildTool::Stairs
                     | BuildTool::Roof
                     | BuildTool::Wall
                     | BuildTool::Floor => {
@@ -4649,7 +5021,7 @@ impl Game {
             self.build_tool == BuildTool::Sphere && !selected.substance.can_brush();
         let mode = match self.build_tool {
             BuildTool::Sphere if brush_blocked => format!(
-                "Modo Pincel   |   {} no va con pincel: usa Bloque/Tejado/Pared o Arbol",
+                "Modo Pincel   |   {} no va con pincel: usa Bloque/Losa/Escalera/Tejado/Pared o Arbol",
                 selected.substance.name()
             ),
             BuildTool::Sphere => {
@@ -4658,6 +5030,15 @@ impl Game {
             BuildTool::Block => format!(
                 "Modo Bloque de {}   |   clic derecho para colocar   |   V pincel",
                 selected.substance.name()
+            ),
+            BuildTool::Slab => format!(
+                "Modo Losa de {}   |   clic derecho   |   Z deshacer",
+                selected.substance.name()
+            ),
+            BuildTool::Stairs => format!(
+                "Modo Escalera de {}  {} grados   |   clic derecho   |   R orientar",
+                selected.substance.name(),
+                self.piece_rotation * 90
             ),
             BuildTool::Roof => format!(
                 "Modo Tejado de {}  {} grados   |   clic derecho   |   R orientar",
@@ -4730,7 +5111,7 @@ impl Game {
 
         // Controls hint (bottom-left).
         ui::shadow_text(
-            "WASD | ESPACIO | G rueda | B bloque | T tejado | V pincel | R rotar | F5 camara | E inventario",
+            "WASD | G rueda | B bloque | L losa | K escalera | T tejado | V pincel | R rotar | Z deshacer | F5 camara | E inventario",
             20.0,
             sh - 20.0,
             13.0,
@@ -4931,12 +5312,14 @@ impl Game {
             1.0,
         );
         let tool_gap = 14.0f32;
-        let tool_cols = 4usize;
+        let tool_cols = 5usize;
         let tool_w = (grid_w - (tool_cols - 1) as f32 * tool_gap) / tool_cols as f32;
         let tool_h = 100.0f32;
         let tools = [
             BuildTool::Sphere,
             BuildTool::Block,
+            BuildTool::Slab,
+            BuildTool::Stairs,
             BuildTool::Roof,
             BuildTool::Wall,
             BuildTool::Floor,
@@ -5018,6 +5401,34 @@ impl Game {
                     );
                     draw_line(cx - s, cyy - 3.0, cx + s, cyy - 3.0, 1.0, dark);
                     draw_line(cx - s, cyy + 4.0, cx + s, cyy + 4.0, 1.0, dark);
+                }
+                BuildTool::Slab => {
+                    let cyy = ty + 58.0;
+                    draw_rectangle(cx - 30.0, cyy - 6.0, 60.0, 16.0, base);
+                    draw_rectangle(cx - 30.0, cyy - 6.0, 60.0, 5.0, light);
+                    draw_rectangle_lines(
+                        cx - 30.0,
+                        cyy - 6.0,
+                        60.0,
+                        16.0,
+                        1.2,
+                        dark,
+                    );
+                }
+                BuildTool::Stairs => {
+                    let cyy = ty + 62.0;
+                    for (w, up) in [(56.0f32, 2.0f32), (40.0, 14.0), (24.0, 26.0)] {
+                        draw_rectangle(cx - w * 0.5, cyy - up, w, 12.0, base);
+                        draw_rectangle(cx - w * 0.5, cyy - up, w, 4.0, light);
+                        draw_rectangle_lines(
+                            cx - w * 0.5,
+                            cyy - up,
+                            w,
+                            12.0,
+                            1.0,
+                            dark,
+                        );
+                    }
                 }
                 BuildTool::Roof => {
                     let cyy = ty + 60.0;
@@ -5105,6 +5516,8 @@ impl Game {
             let hint = match *tool {
                 BuildTool::Sphere => "esfera de materia",
                 BuildTool::Block => "cubo de 1 m para casas",
+                BuildTool::Slab => "media altura: losas y techos",
+                BuildTool::Stairs => "R: orientar la escalera",
                 BuildTool::Roof => "R: orientar la pendiente",
                 BuildTool::Wall | BuildTool::Floor => "R: girar 90 grados",
                 BuildTool::Water | BuildTool::Lava => "clic derecho: verter",
@@ -5791,5 +6204,103 @@ async fn main() {
         }
 
         next_frame().await;
+    }
+}
+
+#[cfg(test)]
+mod construction_tests {
+    use super::*;
+
+    fn piece(shape: PieceShape, yaw: f32) -> Structure {
+        Structure {
+            center: vec3(10.0, 5.5, 20.0),
+            half: vec3(0.5, 0.5, 0.5),
+            yaw,
+            substance: Substance::Wood,
+            shape,
+        }
+    }
+
+    #[test]
+    fn stairs_have_four_walkable_steps() {
+        let boxes = colliders_for(&piece(PieceShape::Stairs, 0.0));
+        assert_eq!(boxes.len(), 4);
+        let tops: Vec<f32> = boxes
+            .iter()
+            .map(|b| b.center.y + b.half.y)
+            .collect();
+        assert!(
+            tops.windows(2).all(|w| w[1] > w[0] + 0.2),
+            "stair tops should rise: {:?}",
+            tops
+        );
+    }
+
+    #[test]
+    fn wedge_colliders_step_down_toward_positive_z() {
+        let boxes = colliders_for(&piece(PieceShape::Wedge, 0.0));
+        assert_eq!(boxes.len(), 4);
+        let tops: Vec<f32> = boxes
+            .iter()
+            .map(|b| b.center.y + b.half.y)
+            .collect();
+        assert!(
+            tops.windows(2).all(|w| w[1] < w[0] - 0.2),
+            "wedge tops should descend: {:?}",
+            tops
+        );
+    }
+
+    #[test]
+    fn rotated_stairs_swap_their_axis() {
+        let flat = colliders_for(&piece(PieceShape::Stairs, 0.0));
+        let rotated = colliders_for(&piece(PieceShape::Stairs, std::f32::consts::FRAC_PI_2));
+        let flat_dz = flat[3].center.z - flat[0].center.z;
+        let rot_dx = rotated[3].center.x - rotated[0].center.x;
+        assert!(flat_dz.abs() > 0.5);
+        assert!(rot_dx.abs() > 0.5);
+    }
+}
+
+#[cfg(test)]
+mod construction_walk_tests {
+    use super::*;
+
+    #[test]
+    fn player_climbs_a_stair_block() {
+        let mut world = World::new(WorldParams {
+            flat: true,
+            ..WorldParams::default()
+        });
+        let ground = world.surface_height(128.5, 128.5);
+        let stairs = Structure {
+            center: vec3(128.5, ground + 0.5, 128.5),
+            half: vec3(0.5, 0.5, 0.5),
+            yaw: 0.0,
+            substance: Substance::Wood,
+            shape: PieceShape::Stairs,
+        };
+        world.build_boxes = colliders_for(&stairs);
+        let mut player = Player::new(vec3(128.5, ground + 0.15, 127.0));
+        let mut max_y = player.pos.y;
+        for _ in 0..120 {
+            player.update(
+                &world,
+                1.0 / 60.0,
+                vec3(0.0, 0.0, 1.0),
+                false,
+                false,
+                false,
+                21.0,
+                world.params.sea_level,
+            );
+            max_y = max_y.max(player.pos.y);
+        }
+        assert!(
+            max_y > ground + 0.60,
+            "player did not climb the stairs: max_y={} ground={}",
+            max_y,
+            ground
+        );
     }
 }

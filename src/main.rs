@@ -33,7 +33,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.6.0-juego";
+const GAME_BUILD: &str = "0.7.0-mundo";
 
 fn window_conf() -> Conf {
     Conf {
@@ -538,18 +538,33 @@ impl Loading {
                                 );
                                 world.mark_edited(min, max);
                             }
-                            world.water_mask.copy_from_slice(&save.water_mask);
+                            // Natural water/sea is regenerated. Only override
+                            // columns touched by the saved edits, so new
+                            // rivers and lakes keep their water.
+                            for i in 0..world.water_mask.len().min(save.water_mask.len()) {
+                                if world.edited_mask[i] {
+                                    world.water_mask[i] = save.water_mask[i];
+                                }
+                            }
                             world.rebuild_water_render();
-                            let generated = world.trees.len();
-                            for tree in save.trees.iter().skip(generated) {
-                                world.trees.push(world::TreeData {
-                                    x: tree.x,
-                                    z: tree.z,
-                                    ground: tree.ground,
-                                    height: tree.height,
-                                    radius: tree.radius,
-                                    seed: tree.seed,
+                            // Match trees by position/seed instead of index:
+                            // generation changes can alter the generated count.
+                            for tree in &save.trees {
+                                let exists = world.trees.iter().any(|t| {
+                                    (t.x - tree.x).abs() < 0.25
+                                        && (t.z - tree.z).abs() < 0.25
+                                        && t.seed == tree.seed
                                 });
+                                if !exists {
+                                    world.trees.push(world::TreeData {
+                                        x: tree.x,
+                                        z: tree.z,
+                                        ground: tree.ground,
+                                        height: tree.height,
+                                        radius: tree.radius,
+                                        seed: tree.seed,
+                                    });
+                                }
                             }
                             self.spawn = save.player.pos;
                         }

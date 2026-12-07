@@ -180,9 +180,15 @@ impl SaveGame {
 
     pub fn apply_to_game(&self, game: &mut Game, inventory: &mut Inventory) {
         game.structures = self.structures.clone();
-        for (i, tree) in self.trees.iter().enumerate() {
-            if i < game.tree_alive.len() {
-                game.tree_alive[i] = tree.alive;
+        for tree in &self.trees {
+            if let Some(i) = game.world.trees.iter().position(|t| {
+                (t.x - tree.x).abs() < 0.25
+                    && (t.z - tree.z).abs() < 0.25
+                    && t.seed == tree.seed
+            }) {
+                if i < game.tree_alive.len() {
+                    game.tree_alive[i] = tree.alive;
+                }
             }
         }
         game.player.pos = self.player.pos;

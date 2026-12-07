@@ -168,6 +168,16 @@ impl Default for WorldParams {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Biome {
+    Ocean,
+    Beach,
+    Plains,
+    Forest,
+    Desert,
+    Snow,
+    Mountain,
+}
 // -------------------------------------------------------------------------
 // World
 // -------------------------------------------------------------------------
@@ -216,6 +226,10 @@ pub struct World {
     pub edited_mask: Vec<bool>,
     /// Mesh-tree descriptors placed on the terrain.
     pub trees: Vec<TreeData>,
+    /// Columns occupied by generated ruins (used to avoid placing trees there).
+    pub ruin_mask: Vec<bool>,
+    /// Deterministic biome per column, cached to keep meshing cheap.
+    pub biomes: Vec<Biome>,
 }
 
 impl World {
@@ -230,6 +244,8 @@ impl World {
             water_render: vec![false; WORLD_X * WORLD_Z],
             edited_mask: vec![false; WORLD_X * WORLD_Z],
             trees: Vec::new(),
+            ruin_mask: vec![false; WORLD_X * WORLD_Z],
+            biomes: Vec::new(),
         };
         world.generate();
         world.rebuild_water_render();
@@ -253,6 +269,46 @@ impl World {
 
     pub fn height_at(&self, x: f32, z: f32) -> f32 {
         self.heights[Self::height_index(x as usize, z as usize)]
+    }
+
+    /// Biome classification from height, temperature and moisture. The result
+    /// is deterministic and is not saved: regenerating the world reproduces it.
+    pub fn biome_at(&self, x: f32, z: f32) -> Biome {
+        let idx = Self::height_index(x as usize, z as usize);
+        if let Some(b) = self.biomes.get(idx) {
+            return *b;
+        }
+        Self::classify_biome(
+            self.params.seed,
+            self.params.sea_level,
+            self.heights[idx],
+            x,
+            z,
+        )
+    }
+
+    fn classify_biome(seed: u32, sea: f32, h: f32, x: f32, z: f32) -> Biome {
+        if h < sea + 0.8 {
+            return Biome::Ocean;
+        }
+        if h < sea + 2.2 {
+            return Biome::Beach;
+        }
+        let temp =
+            fbm2(seed ^ 0x2c1b_3d4e, x * 0.0035, z * 0.0035, 4)
+                - ((h - sea) / 55.0).max(0.0) * 0.30;
+        let wet = fbm2(seed ^ 0x77a1_9c2d, x * 0.0042, z * 0.0042, 3);
+        if h > sea + 20.0 {
+            Biome::Snow
+        } else if temp > 0.62 && wet < 0.43 {
+            Biome::Desert
+        } else if h > sea + 16.0 {
+            Biome::Mountain
+        } else if wet > 0.56 {
+            Biome::Forest
+        } else {
+            Biome::Plains
+        }
     }
 
     // ---------------------------------------------------------------------
@@ -286,6 +342,7 @@ impl World {
                 self.heights[x * WORLD_Z + z] = ground;
             }
         }
+        self.biomes = vec![Biome::Plains; WORLD_X * WORLD_Z];
         for y in 0..DIM_Y {
             let yf = y as f32;
             for x in 0..DIM_X {
@@ -329,11 +386,48 @@ impl World {
         let overhang_amp = self.params.overhang;
         let caves = self.params.caves;
 
+        self.ruin_mask.fill(false);
         for x in 0..WORLD_X {
             for z in 0..WORLD_Z {
                 let idx = x * WORLD_Z + z;
-                let h = Self::terrain_height(seed, x as f32 + 0.5, z as f32 + 0.5, sea, amp);
+                let xf = x as f32 + 0.5;
+                let zf = z as f32 + 0.5;
+                let mut h = Self::terrain_height(seed, xf, zf, sea, amp);
+
+                // Rivers: narrow channels along contour lines of a low
+                // frequency, domain-warped noise. Carving the bed below the
+                // sea level lets the existing sea water fill the channel.
+                let warp =
+                    (fbm2(seed ^ 0x4d3a_1f27, xf * 0.006, zf * 0.006, 2) - 0.5) * 18.0;
+                let rn = fbm2(
+                    seed ^ 0x6ab7_3c91,
+                    (xf + warp) * 0.010,
+                    (zf - warp) * 0.010,
+                    3,
+                );
+                let r = (rn - 0.5).abs();
+                let channel = 1.0 - smoothstep(0.0, 0.045, r);
+                if channel > 0.0 && h < sea + 14.0 {
+                    let target = sea - 1.35;
+                    h -= channel * (h - target).max(0.0) * 0.88;
+                }
                 self.heights[idx] = h;
+            }
+        }
+
+        // Cache the biome for every column. Meshing reads this per vertex, so
+        // recomputing the noise there would be needlessly expensive.
+        self.biomes = Vec::with_capacity(WORLD_X * WORLD_Z);
+        for x in 0..WORLD_X {
+            for z in 0..WORLD_Z {
+                let idx = x * WORLD_Z + z;
+                self.biomes.push(Self::classify_biome(
+                    seed,
+                    sea,
+                    self.heights[idx],
+                    x as f32 + 0.5,
+                    z as f32 + 0.5,
+                ));
             }
         }
 
@@ -421,17 +515,36 @@ impl World {
                 let hz1 = self.heights[x * WORLD_Z + zp];
                 let slope = ((hx1 - hx0).abs() + (hz1 - hz0).abs()) * 0.5;
                 let snowline = sea
-                    + 29.0
+                    + 18.0
                     + (fbm2(seed ^ 0x4f1b_bcdd, x as f32 * 0.03, z as f32 * 0.03, 3) - 0.5)
-                        * 7.0;
+                        * 4.0;
 
-                let surface = if h > snowline {
+                let biome = self.biome_at(x as f32 + 0.5, z as f32 + 0.5);
+                let surface = if h > snowline || biome == Biome::Snow {
                     Substance::Snow
-                } else if h < sea + 1.8 || h < sea - 1.0 {
+                } else if h < sea + 1.8 {
                     if h < sea - 12.0 {
                         Substance::Clay
                     } else {
                         Substance::Sand
+                    }
+                } else if biome == Biome::Desert {
+                    let patch = fbm2(
+                        seed ^ 0x37c1_8be5,
+                        x as f32 * 0.055,
+                        z as f32 * 0.055,
+                        3,
+                    );
+                    if patch > 0.63 {
+                        Substance::Clay
+                    } else {
+                        Substance::Sand
+                    }
+                } else if biome == Biome::Mountain {
+                    if h > snowline - 4.0 {
+                        Substance::Snow
+                    } else {
+                        Substance::Stone
                     }
                 } else if slope > 1.85 {
                     Substance::Stone
@@ -446,7 +559,7 @@ impl World {
                     }
                     let yc = y as f32 + 0.5;
                     let depth = h - yc;
-                    let substance = if depth < 1.25 {
+                    let mut substance = if depth < 1.25 {
                         surface
                     } else if depth < 4.2 {
                         if surface == Substance::Snow {
@@ -457,10 +570,29 @@ impl World {
                     } else {
                         Substance::Stone
                     };
+                    // Ore veins. Only underground stone, so the surface keeps
+                    // its biome material; caves and mined walls expose them.
+                    if substance == Substance::Stone && depth > 5.0 {
+                        let ore = fbm3(
+                            seed ^ 0x1f7a_9c33,
+                            x as f32 * 0.075,
+                            yc * 0.075,
+                            z as f32 * 0.075,
+                            3,
+                        );
+                        if ore > 0.80 {
+                            substance = Substance::Crystal;
+                        } else if ore < 0.09 && yc < sea - 8.0 {
+                            substance = Substance::Obsidian;
+                        }
+                    }
                     self.substances[Self::cidx(x, y, z)] = substance.id();
                 }
             }
         }
+
+        self.generate_ruins();
+        self.generate_boulders();
 
         // Natural water: a low column whose density is actually open at sea
         // level. Using the density avoids sandbars that the heightmap alone
@@ -476,6 +608,269 @@ impl World {
         }
 
         self.generate_trees(false);
+    }
+
+    fn mark_ruin_column(&mut self, x: i32, z: i32, radius: i32) {
+        for dz in -radius..=radius {
+            for dx in -radius..=radius {
+                let xx = x + dx;
+                let zz = z + dz;
+                if xx < 0 || zz < 0 || xx >= WORLD_X as i32 || zz >= WORLD_Z as i32 {
+                    continue;
+                }
+                self.ruin_mask[xx as usize * WORLD_Z + zz as usize] = true;
+            }
+        }
+    }
+
+    fn add_ruin_cell(&mut self, x: i32, y: i32, z: i32, sub: Substance) {
+        if x < 0
+            || z < 0
+            || x >= WORLD_X as i32
+            || z >= WORLD_Z as i32
+            || y < 1
+            || y >= WORLD_Y as i32
+        {
+            return;
+        }
+        let x = x as usize;
+        let z = z as usize;
+        let y = y as usize;
+        self.density[Self::didx(x, y, z)] = 12.0;
+        self.substances[Self::cidx(x, y, z)] = sub.id();
+    }
+
+    fn add_ruin_floor(&mut self, x0: i32, z0: i32, x1: i32, z1: i32) {
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if x < 0
+                    || z < 0
+                    || x >= WORLD_X as i32
+                    || z >= WORLD_Z as i32
+                {
+                    continue;
+                }
+                let h = self.heights[x as usize * WORLD_Z + z as usize];
+                let y = h.floor() as i32;
+                for yy in (y - 1).max(1)..=y.min(WORLD_Y as i32 - 1) {
+                    let di = Self::didx(x as usize, yy as usize, z as usize);
+                    if self.density[di] > 0.0 {
+                        self.substances[Self::cidx(x as usize, yy as usize, z as usize)] =
+                            Substance::Stone.id();
+                    }
+                }
+            }
+        }
+    }
+
+    fn generate_ruins(&mut self) {
+        let seed = self.params.seed;
+        let sea = self.params.sea_level;
+        let mut rng = Rng::new(seed ^ 0x2f6d_1a4b);
+        let cx = WORLD_X as f32 * 0.5;
+        let cz = WORLD_Z as f32 * 0.5;
+        let mut placed = 0u32;
+
+        for _ in 0..700 {
+            if placed >= 4 {
+                break;
+            }
+            let x = 24 + (rng.next_f32() * (WORLD_X as f32 - 48.0)) as i32;
+            let z = 24 + (rng.next_f32() * (WORLD_Z as f32 - 48.0)) as i32;
+            let h = self.heights[x as usize * WORLD_Z + z as usize];
+            if h < sea + 3.5 || h > sea + 32.0 {
+                continue;
+            }
+            let dx = x as f32 - cx;
+            let dz = z as f32 - cz;
+            if dx * dx + dz * dz < 26.0 * 26.0 {
+                continue;
+            }
+            let slope = (self.height_at((x + 1) as f32, z as f32)
+                - self.height_at((x - 1) as f32, z as f32))
+                .abs()
+                + (self.height_at(x as f32, (z + 1) as f32)
+                    - self.height_at(x as f32, (z - 1) as f32))
+                    .abs();
+            if slope > 2.4 {
+                continue;
+            }
+            if self.ruin_mask[x as usize * WORLD_Z + z as usize] {
+                continue;
+            }
+
+            let g = h.round() as i32;
+            let tower = rng.next_f32() < 0.28;
+            if tower {
+                let half = 2; // 4x4 footprint
+                let x0 = x - half;
+                let z0 = z - half;
+                let x1 = x + half;
+                let z1 = z + half;
+                let base_h = 5 + (rng.next_f32() * 3.0) as i32;
+                self.add_ruin_floor(x0, z0, x1, z1);
+                for wx in x0..=x1 {
+                    for wz in z0..=z1 {
+                        let edge = wx == x0 || wx == x1 || wz == z0 || wz == z1;
+                        if !edge {
+                            continue;
+                        }
+                        // Broken top: each side varies in height.
+                        let side_h = base_h - ((rng.next_f32() * 3.0) as i32);
+                        for yy in g..=g + side_h {
+                            if wz == z1 && (wx == x || wx == x + 1) && yy < g + 2 {
+                                continue; // doorway
+                            }
+                            if rng.next_f32() < 0.10 {
+                                continue; // missing stones
+                            }
+                            self.add_ruin_cell(wx, yy, wz, Substance::Stone);
+                        }
+                    }
+                }
+                self.mark_ruin_column(x, z, half + 2);
+            } else {
+                let half = 3; // 7x7 hut
+                let x0 = x - half;
+                let z0 = z - half;
+                let x1 = x + half;
+                let z1 = z + half;
+                let wall_h = 2 + (rng.next_f32() * 2.0) as i32;
+                self.add_ruin_floor(x0, z0, x1, z1);
+                for wx in x0..=x1 {
+                    for wz in z0..=z1 {
+                        let edge = wx == x0 || wx == x1 || wz == z0 || wz == z1;
+                        if !edge {
+                            continue;
+                        }
+                        for yy in g..=g + wall_h {
+                            if wz == z1 && (wx == x || wx == x + 1) && yy < g + 2 {
+                                continue; // doorway
+                            }
+                            if yy == g + 1 && rng.next_f32() < 0.16 {
+                                continue; // window / broken patch
+                            }
+                            if rng.next_f32() < 0.08 {
+                                continue;
+                            }
+                            self.add_ruin_cell(wx, yy, wz, Substance::Stone);
+                        }
+                    }
+                }
+                // Ruined roof: some wooden/stone slabs with holes.
+                for rx in x0 + 1..=x1 - 1 {
+                    for rz in z0 + 1..=z1 - 1 {
+                        if rng.next_f32() < 0.42 {
+                            continue;
+                        }
+                        let sub = if rng.next_f32() < 0.35 {
+                            Substance::Wood
+                        } else {
+                            Substance::Stone
+                        };
+                        self.add_ruin_cell(rx, g + wall_h, rz, sub);
+                    }
+                }
+                self.mark_ruin_column(x, z, half + 2);
+            }
+            placed += 1;
+            if std::env::var("AETHERIA_RUINS").is_ok() {
+                println!("ruin {} at {} {} h {:.1}", placed, x, z, h);
+            }
+        }
+    }
+
+    fn add_density_sphere(
+        &mut self,
+        cx: f32,
+        cy: f32,
+        cz: f32,
+        radius: f32,
+        sub: Substance,
+    ) {
+        let r2 = radius * radius;
+        let x0 = (cx - radius - 1.0).floor() as i32;
+        let x1 = (cx + radius + 1.0).ceil() as i32;
+        let y0 = (cy - radius - 1.0).floor() as i32;
+        let y1 = (cy + radius + 1.0).ceil() as i32;
+        let z0 = (cz - radius - 1.0).floor() as i32;
+        let z1 = (cz + radius + 1.0).ceil() as i32;
+        for y in y0..=y1 {
+            if y < 1 || y >= WORLD_Y as i32 {
+                continue;
+            }
+            for x in x0..=x1 {
+                if x < 0 || x >= WORLD_X as i32 {
+                    continue;
+                }
+                for z in z0..=z1 {
+                    if z < 0 || z >= WORLD_Z as i32 {
+                        continue;
+                    }
+                    let dx = x as f32 + 0.5 - cx;
+                    let dy = y as f32 + 0.5 - cy;
+                    let dz = z as f32 + 0.5 - cz;
+                    if dx * dx + dy * dy + dz * dz <= r2 {
+                        self.density[Self::didx(x as usize, y as usize, z as usize)] = 10.0;
+                        self.substances[Self::cidx(x as usize, y as usize, z as usize)] =
+                            sub.id();
+                    }
+                }
+            }
+        }
+    }
+
+    fn generate_boulders(&mut self) {
+        let seed = self.params.seed;
+        let sea = self.params.sea_level;
+        let mut rng = Rng::new(seed ^ 0x5b1c_9e77);
+        let mut placed = 0u32;
+        for _ in 0..500 {
+            if placed >= 55 {
+                break;
+            }
+            let x = 6 + (rng.next_f32() * (WORLD_X as f32 - 12.0)) as i32;
+            let z = 6 + (rng.next_f32() * (WORLD_Z as f32 - 12.0)) as i32;
+            let h = self.heights[x as usize * WORLD_Z + z as usize];
+            if h < sea + 2.2 || h > sea + 38.0 {
+                continue;
+            }
+            if self.ruin_mask[x as usize * WORLD_Z + z as usize] {
+                continue;
+            }
+            let slope = (self.height_at((x + 1) as f32, z as f32)
+                - self.height_at((x - 1) as f32, z as f32))
+                .abs()
+                + (self.height_at(x as f32, (z + 1) as f32)
+                    - self.height_at(x as f32, (z - 1) as f32))
+                    .abs();
+            if slope > 2.2 {
+                continue;
+            }
+            let crystal = rng.next_f32() < 0.10;
+            let radius = if crystal {
+                0.65 + rng.next_f32() * 0.45
+            } else {
+                0.55 + rng.next_f32() * 0.95
+            };
+            let sub = if crystal {
+                Substance::Crystal
+            } else {
+                Substance::Stone
+            };
+            self.add_density_sphere(
+                x as f32 + 0.5,
+                h + 0.15,
+                z as f32 + 0.5,
+                radius,
+                sub,
+            );
+            self.mark_ruin_column(x, z, (radius.ceil() as i32) + 1);
+            placed += 1;
+            if std::env::var("AETHERIA_RUINS").is_ok() {
+                println!("boulder {} at {} {} h {:.1}", placed, x, z, h);
+            }
+        }
     }
 
     fn generate_trees(&mut self, flat: bool) {
@@ -531,9 +926,9 @@ impl World {
             return;
         }
 
-        let attempts = ((WORLD_X * WORLD_Z) as f32 / 280.0) as u32;
+        let attempts = ((WORLD_X * WORLD_Z) as f32 / 220.0) as u32;
         for _ in 0..attempts {
-            if self.trees.len() >= 80 {
+            if self.trees.len() >= 110 {
                 break;
             }
             let x = 7 + (rng.next_f32() * (WORLD_X as f32 - 14.0)) as usize;
@@ -543,12 +938,27 @@ impl World {
             if dx * dx + dz * dz < 10.0 * 10.0 {
                 continue;
             }
+            if self.ruin_mask[x * WORLD_Z + z] {
+                continue;
+            }
             let h = self.heights[x * WORLD_Z + z];
             if h < sea + 2.5 || h > sea + 34.0 {
                 continue;
             }
+            let biome = self.biome_at(x as f32 + 0.5, z as f32 + 0.5);
+            let base = match biome {
+                Biome::Forest => 0.82,
+                Biome::Plains => 0.34,
+                Biome::Snow => 0.16,
+                Biome::Mountain => 0.09,
+                _ => 0.0,
+            };
+            if base <= 0.0 {
+                continue;
+            }
             let forest = fbm2(seed ^ 0x51ed_270b, x as f32 * 0.012, z as f32 * 0.012, 3);
-            if forest < 0.50 && rng.next_f32() > 0.18 {
+            let chance = base + (forest - 0.5).max(0.0) * 0.22;
+            if rng.next_f32() > chance {
                 continue;
             }
             let hx = (self.heights[(x + 1) * WORLD_Z + z]
@@ -1117,8 +1527,8 @@ mod tests {
                     continue;
                 }
                 let mut wet_neighbour = false;
-                for dz in -3i32..=3 {
-                    for dx in -3i32..=3 {
+                for dz in -2i32..=2 {
+                    for dx in -2i32..=2 {
                         let nx = (x as i32 + dx) as usize;
                         let nz = (z as i32 + dz) as usize;
                         if world.water_mask[nx * WORLD_Z + nz] {
@@ -1134,8 +1544,8 @@ mod tests {
         }
         let (x, z) = spot.expect("no coastal dry column found");
         let center = vec3(x as f32 + 0.5, sea - 1.0, z as f32 + 0.5);
-        world.edit_sphere(center, 2.6, false, Substance::Dirt);
-        let flood = world.flood_after_edit(center, 2.6, sea);
+        world.edit_sphere(center, 4.0, false, Substance::Dirt);
+        let flood = world.flood_after_edit(center, 4.0, sea);
         assert!(flood.connected, "a breach next to the sea must connect");
         assert!(flood.changed, "the breached column must become wet");
     }

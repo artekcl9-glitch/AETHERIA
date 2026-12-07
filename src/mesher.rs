@@ -406,6 +406,17 @@ fn terrain_color(world: &World, substance: Substance, p: Vec3, normal: Vec3) -> 
         c = c.lerp(vec3(0.26, 0.32, 0.15), 0.35);
     }
 
+    // Biome tint: forests are lusher, plains more neutral, deserts/yellow
+    // patches dry out the grass. The surface type is chosen in world.rs.
+    if substance == Substance::Grass {
+        match world.biome_at(p.x, p.z) {
+            world::Biome::Forest => c *= vec3(0.86, 1.06, 0.82),
+            world::Biome::Plains => c *= vec3(1.02, 1.01, 0.96),
+            world::Biome::Desert => c = c.lerp(Substance::Sand.base_color(), 0.55),
+            _ => {}
+        }
+    }
+
     // Darken deep cave walls slightly (the shader adds the actual darkness).
     if p.y < world.params.sea_level - 6.0 {
         c *= 0.86;

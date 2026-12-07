@@ -8,18 +8,22 @@ razonable.
 
 - Motor: **Rust + macroquad 0.4.16**, shaders GLSL 100 incluidos en el binario.
 - Mundo de densidad `256 × 96 × 256`, chunks de 16³, *marching tetrahedra*.
-- ~11.100 líneas. `src/main.rs` concentra **6.874 líneas**: juego, UI, fluidos,
+- ~11.500 líneas. `src/main.rs` concentra **6.889 líneas**: juego, UI, fluidos,
   herramientas, árboles, cámara y render.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.6.0-juego**.
+- Última build visible en pantalla: **BUILD 0.7.0-mundo**.
 - `cargo test --release`: 15 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
 
 - Terreno suave por campo de densidad, mundo natural con colinas, costas,
   cuevas y mar; modo plano opcional en Ajustes → Mundo.
+- Biomas (llanura, bosque, desierto, nieve, montaña, playa), ríos/canales,
+  picos nevados, ruinas de piedra, rocas de cristal y vetas subterráneas.
+- Generación determinista; las ruinas/rocas se hornean en densidad y se pueden
+  excavar. El modo plano no genera ríos ni ruinas.
 - Chunks con mallado incremental y descarga por distancia.
 - Cámara 1ª/3ª persona, avatar, colisiones, vuelo, sprint, natación.
 - Edición esférica de materia y fluidos (agua y lava) con simulación de altura.
@@ -146,18 +150,47 @@ Lo que aún falta:
 - **Guardado de la cámara en tercera persona / vuelo**: sí se guarda; lo que no
   se guarda es el estado de las simulaciones de fluido.
 
-### 4. Mundo y contenido
+### 4. Mundo y contenido — primera pasada entregada (build 0.7.0-mundo)
 
-- Mundo **finito** de 256×96×256; se acaba pronto.
-- Un solo tipo de generación; faltan biomas diferenciados, ríos, lagos, cuevas
-  conectadas, ruinas, aldeas y estructuras.
-- La simulación de fluidos es **local por cubeta** (rejilla 96×96 alrededor del
-  punto); no es un fluido global del mundo.
-- Persistencia basica implementada (ediciones, piezas, arboles, agua del mar); faltan los fluidos locales de cubeta y el estado de simulaciones.
+Ya implementado:
+
+- **Biomas** (`Biome`): océano, playa, llanura, bosque, desierto, nieve y
+  montaña. Se clasifican por altura + temperatura + humedad y se cachean en
+  `biomes: Vec<Biome>` por columna (65.536).
+- **Superficies por bioma**: arena/arcilla en desierto y costa, nieve/piedra en
+  altura, hierba en llanura/bosque, con tinte de hierba distinto.
+- **Ríos y canales**: `terrain_height` se modula con un ruido con *domain warp*;
+  el cauce se rebaja a `sea - 1.35` y la máscara de agua del mar lo llena.
+- **Picos nevados** con línea de nieve a `sea + 18 ± 4`.
+- **Ruinas**: casas y torres de piedra con puertas, ventanas, techos agujereados
+  y escombros, horneadas en densidad (10–12) y excavables. `ruin_mask` evita
+  árboles dentro.
+- **Rocas y afloramientos**: piedra y cristal repartidos por el terreno.
+- **Vetas subterráneas**: cristal y obsidiana en la piedra profunda según
+  `fbm3`, visibles al abrir cuevas.
+- **Partidas compatibles**: árboles emparejados por posición+semilla y agua
+  sobrescrita solo en columnas editadas; los cambios de generación no rompen
+  las piezas/ediciones guardadas.
+
+Lo que aún falta:
+
+- El mundo sigue siendo **finito** (256×96×256). Ampliarlo exige reducir la
+  memoria del campo (u8 / sparse / streaming) o aceptar más RAM.
+- Los **lagos por encima del nivel del mar** necesitan niveles de agua por
+  columna; hoy los ríos/lagos usan el nivel del mar.
+- **Aldeas, caminos, mazmorras y más tipos de ruina**. Hay 4 ruinas por mundo,
+  no una red de asentamientos.
+- **Flora específica**: cactus, flores, arbustos, cultivos, raíces.
+- Los **árboles** siguen siendo mallas aparte, no densidad: no se pueden
+  excavar ni integrar con cuevas.
+- **Física de fluidos global**: los ríos son agua estática del mar; los cubos
+  siguen siendo simulaciones locales 96×96.
+- **Clima, estaciones y mobs por bioma**.
+- **Más minerales y crafteo**: solo hay cristal/obsidiana como vetas.
 
 ### 5. Deuda técnica
 
-- `src/main.rs` es un **monolito** de 6.874 líneas. Cualquier cambio visual
+- `src/main.rs` es un **monolito** de 6.889 líneas. Cualquier cambio visual
   obliga a tocar render, UI y juego a la vez. Primer paso recomendado: separar
   en módulos (`render/`, `game/`, `build/`, `ui/`, `audio/`).
 - El **mallado corre en el hilo principal**; solo la generación inicial usa un
@@ -181,6 +214,13 @@ Lo que aún falta:
   unidos al mar y las ediciones sí, pero los cubos de agua/lava se pierden.
 - El menú de inicio y la pausa son UI 2D inmediata; no hay navegación con mando
   ni foco de teclado más allá de los atajos.
+- La generación 0.7 es más cara: biomas (65k columnas), ruido de ríos, vetas
+  triples, ruinas y rocas. El cache de biomas evita recalcular en el mesher.
+- Los ríos cambian el terreno base: una partida antigua conserva piezas y
+  ediciones, pero el terreno alrededor puede cambiar. Árboles y agua se
+  emparejan/mezclan para reducir el impacto; no hay migrador de generación.
+- Las ruinas/rocas son densidad, no objetos: no se pueden seleccionar ni
+  guardar individualmente; sus ediciones van al log del pincel.
 
 ## Por qué sigue sin ser fotorrealista
 
@@ -260,6 +300,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_SHAPE=1` coloca una fila de bloque, losa, escalera, cuña y una escalera transitable.
 - `AETHERIA_STACK=1` coloca un piso y apila dos bloques encima usando el raycast de construcción.
 - `AETHERIA_SAVE=ruta` cambia el archivo de partida; `AETHERIA_CONTINUE=1` carga al arrancar; `AETHERIA_SAVETEST=1` coloca marcador, edita, guarda y sale; `AETHERIA_STARTMENU_SHOT=ruta.png` captura el menú de inicio.
+- `AETHERIA_RUINS=1` imprime posiciones de ruinas/rocas; `AETHERIA_STATS=1` imprime tierra/alturas/spawn.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

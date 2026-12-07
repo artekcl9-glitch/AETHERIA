@@ -8,9 +8,13 @@ El terreno sigue siendo orgánico, pero para **construir casas** hay herramienta
 
 La build **0.5.1-construccion** añadió geometría y construcción: piezas con **bordes biselados**, **losas** de media altura, **escaleras transitables**, rampas con **colisión escalonada**, colisionadores derivados de cada pieza y **deshacer** con `Z`. Todo ello sobre el pipeline visual de la 0.4: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica.
 
-La build **0.6.0-juego** añade la capa de juego: **menú de inicio** con Nueva partida / Continuar / Salir, **guardado y carga** en `savegame.aeth`, **pausa** con Tab/Esc y botones de guardar, cargar y salir al menú. El guardado conserva ajustes, jugador, inventario, piezas, árboles, ediciones del terreno y el estado del agua.
+La build **0.6.0-juego** añadió la capa de juego: **menú de inicio** con Nueva partida / Continuar / Salir, **guardado y carga** en `savegame.aeth`, **pausa** con Tab/Esc y botones de guardar, cargar y salir al menú. El guardado conserva ajustes, jugador, inventario, piezas, árboles, ediciones del terreno y el estado del agua.
 
-![Vista del mundo natural](docs/mundo-dia.png)
+La build **0.7.0-mundo** añade contenido de mundo: **biomas** (llanura, bosque, desierto, nieve, montaña y playa), **ríos y canales** que se llenan con el agua del mar, **picos nevados**, **ruinas de piedra** horneadas en el terreno, **rocas y afloramientos de cristal**, y **vetas de cristal/obsidiana** bajo tierra. Todo se genera de forma determinista a partir de la semilla.
+
+![Vista del mundo natural: biomas, río, nieve y ruinas](docs/mundo-dia.png)
+
+![Ruina de piedra con puerta y pico nevado al fondo](docs/ruinas.png)
 
 > **Mundo natural por defecto.** El modo plano sigue disponible como opción de
 > pruebas en **Ajustes → Mundo → MUNDO PLANO**; al activarlo y aplicar se genera
@@ -20,6 +24,12 @@ La build **0.6.0-juego** añade la capa de juego: **menú de inicio** con Nueva 
 
 - Mundo finito de **256 × 96 × 256** bloques de densidad, dividido en chunks de 16³ que se modelan y descargan de forma incremental.
 - Terreno generado con ruido de valor determinista propio: continentes, colinas, crestas, cuevas, overhangs, playas, nieve y bosques.
+- **Biomas**: llanura, bosque, desierto, nieve, montaña y playa. Cambian el material de superficie, el tinte de la hierba y la densidad de árboles. El bioma se cachea por columna (65.536 celdas) para que el mallado no recalcule ruido por vértice.
+- **Ríos y canales**: una red de ruido con *domain warp* rebaja el terreno hasta un cauce por debajo del nivel del mar. El agua del mar llena el canal automáticamente, así que hay ríos transitables y navegables que atraviesan el paisaje.
+- **Picos nevados**: por encima de la línea de nieve el terreno pasa a nieve y piedra; los picos más altos quedan blancos y se ven desde lejos.
+- **Ruinas**: casas y torres de piedra en ruinas, con puertas, ventanas, techos agujereados y escombros, horneadas en el campo de densidad. Son excavables con el pincel y no flotan: se asientan en el terreno.
+- **Rocas y afloramientos**: bloques de piedra y cristal repartidos por el paisaje. El cristal brilla y se puede minar.
+- **Vetas subterráneas**: cristal y obsidiana escondidos en la piedra profunda; aparecen al excavar cuevas o túneles.
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
 - **Construcción precisa**: **Bloque** (`B`) coloca cubos de 1 m alineados a una rejilla de medio metro; **Losa** (`L`) coloca una pieza de media altura para techos, escalones y aleros; **Escalera** (`K`) coloca una escalera de cuatro peldaños que se orienta con `R`; **Tejado** (`T`) coloca una cuña inclinada para tejados a dos aguas y rampas. **Pared** y **Piso** siguen disponibles para piezas grandes de 4 m. Clic izquierdo retira una pieza y devuelve su materia; `Z` deshace el último cambio.
 - **Bordes biselados**: cada pieza de caja tiene un chaflán de ~2 cm que separa visualmente los bloques y atrapa la luz. Ya no son cubos perfectos de plástico.
@@ -186,6 +196,11 @@ voxel-realms/
 - Las **salpicaduras y filtraciones** usan un sistema de partículas propio (billboards en diamante con material y shader dedicados). Al excavar se hace una búsqueda local en 3D: si el hueco nuevo conecta por aire con una columna inundada, esa columna pasa a ser agua, se reconstruye la malla de agua y cae una cortina de gotas hasta el fondo. Si no hay conexión real, no aparece nada.
 - La malla de agua solo cubre columnas con agua (más una falda de 4 m bajo las playas, oculta por el terreno y recortada en las columnas editadas). Así la orilla se ve suave y los agujeros secos quedan completamente secos.
 - El **modo plano** (opcional en Ajustes → Mundo) rellena el campo de densidad con un plano constante y asigna hierba/tierra/piedra por profundidad; el agua y el relieve natural se desactivan; los árboles se colocan como mallas sobre la llanura.
+- **Biomas** (`World::biome_at`): se clasifican por altura, temperatura y humedad con `fbm2`, y se cachean en `biomes: Vec<Biome>` por columna. La superficie usa arena/arcilla en desierto/playa, nieve/piedra en altura y hierba en llanura/bosque; el mesher tiñe la hierba según el bioma.
+- **Ríos**: `terrain_height` se modula con `warp + fbm2`; un `smoothstep` estrecho define el cauce, que se rebaja hasta `sea - 1.35`. La máscara de agua existente lo rellena y el agua se malla como el mar.
+- **Ruinas y rocas**: `generate_ruins` y `generate_boulders` escriben densidad alta (10–12) y sustancia en el campo. Las ruinas tienen puerta, ventanas, techos con agujeros y escombros; `ruin_mask` evita que los árboles crezcan dentro. Al ser densidad, se pueden excavar con el pincel.
+- **Vetas**: en la generación de sustancias, la piedra profunda puede convertirse en cristal u obsidiana según `fbm3`, visible al abrir cuevas o minar.
+- **Compatibilidad de partidas**: al cargar, el agua del mar/ríos se regenera y solo se sobrescriben las columnas editadas; los árboles se emparejan por posición+semilla en vez de por índice, así que un cambio de generación no corrompe la partida.
 - Las **piezas de caja** se mallan con caras interiores y un **chaflán de ~2 cm** en las 12 aristas y 8 esquinas. El bisel atrapa la luz, separa bloques apilados y evita el aspecto de cubo perfecto; el collider sigue siendo AABB.
 - El **avatar** se construye con elipsoides animados y se ilumina con el mismo shader del terreno. La cámara por encima del hombro hace un *raycast* hacia atrás para acercarse cuando hay una pared y no atravesar el mundo; el punto de mira y la excavación usan el rayo de la cámara.
 - El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
@@ -214,7 +229,7 @@ voxel-realms/
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.6.0-juego`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.7.0-mundo`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -254,6 +269,9 @@ actual antes de abrirlo.
 - **Guardado end-to-end**: con `AETHERIA_SAVETEST=1` se colocan bloques, se excava un hueco, se guarda y se sale. Con `AETHERIA_CONTINUE=1` y el mismo `AETHERIA_SAVE` se regenera el mundo, se reproducen las ediciones y se restauran jugador, inventario y piezas; la captura `docs/continuar.png` lo muestra.
 - **Menú de inicio y pausa**: capturas `docs/menu-inicio.png` y `docs/menu-juego.png`. El botón CONTINUAR solo aparece si existe `savegame.aeth`; GUARDAR/CARGAR/SALIR funcionan desde la pestaña JUEGO.
 - **Guardado atómico**: el archivo se escribe como `.tmp` y se renombra; el test de corrupción rechaza cabeceras y versiones inválidas.
+- **Mundo 0.7**: biomas, río/canal, pico nevado, ruinas, rocas y vetas revisados en `docs/mundo-dia.png` y `docs/ruinas.png`. Estadística del mundo por defecto: **66,6% tierra**, alturas `24,5..49,8`, mar `30`.
+- **Partida natural 0.7**: se guardó una partida en el mundo natural, se continuó y se comprobó que los bloques, el jugador y la nueva generación (ríos/nieve) conviven; captura `docs/continuar.png`. Los árboles se emparejan por posición+semilla y el agua solo se sobrescribe en columnas editadas.
+- `AETHERIA_RUINS=1` imprime las posiciones de ruinas y rocas durante la generación; útil para inspeccionarlas con `AETHERIA_CAM`.
 - El raycast de construcción se prueba con un rayo vertical al piso (normal +Y) y otro horizontal al lateral de un bloque (normal +X).
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
 - Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.

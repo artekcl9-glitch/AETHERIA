@@ -4,6 +4,8 @@
 //! there are no cubes: hills, caves, cliffs and trees are all organic surfaces.
 //! Everything visual is driven by three built-in GLSL shader programs.
 
+mod atlas;
+mod grass;
 mod inventory;
 mod mesher;
 mod player;
@@ -29,7 +31,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.3.0-build";
+const GAME_BUILD: &str = "0.4.0-visual";
 
 fn window_conf() -> Conf {
     Conf {
@@ -67,6 +69,9 @@ struct Settings {
     sensitivity: f32,
     invert_mouse: bool,
     show_debug: bool,
+    shadows: bool,
+    grass: bool,
+    vignette: bool,
 }
 
 impl Default for Settings {
@@ -91,6 +96,9 @@ impl Default for Settings {
             sensitivity: 0.1000,
             invert_mouse: false,
             show_debug: false,
+            shadows: true,
+            grass: true,
+            vignette: true,
         }
     }
 }
@@ -124,14 +132,47 @@ impl Settings {
 
 struct Materials {
     terrain: Material,
+    grass: Material,
     water: Material,
     water_sim: Material,
     sky: Material,
     splash: Material,
     lava: Material,
+    shadow: Material,
+    vignette: Material,
+    shadow_target: RenderTarget,
+    shadow_depth: Material,
+}
+
+fn terrain_uniforms() -> Vec<UniformDesc> {
+    vec![
+        UniformDesc::new("u_camera_pos", UniformType::Float3),
+        UniformDesc::new("u_sun_dir", UniformType::Float3),
+        UniformDesc::new("u_sun_color", UniformType::Float3),
+        UniformDesc::new("u_sky_color", UniformType::Float3),
+        UniformDesc::new("u_ground_color", UniformType::Float3),
+        UniformDesc::new("u_fog_color", UniformType::Float3),
+        UniformDesc::new("u_fog_density", UniformType::Float1),
+        UniformDesc::new("u_water_level", UniformType::Float1),
+        UniformDesc::new("u_underwater", UniformType::Float1),
+        UniformDesc::new("u_exposure", UniformType::Float1),
+        UniformDesc::new("u_time", UniformType::Float1),
+        UniformDesc::new("u_light_vp", UniformType::Mat4),
+        UniformDesc::new("u_shadow_strength", UniformType::Float1),
+        UniformDesc::new("u_debug", UniformType::Float1),
+    ]
 }
 
 fn load_materials() -> Materials {
+    let shadow_target = render_target_ex(
+        2048,
+        2048,
+        RenderTargetParams {
+            sample_count: 1,
+            depth: true,
+        },
+    );
+
     let terrain = load_material(
         ShaderSource::Glsl {
             vertex: include_str!("../shaders/terrain.vert"),
@@ -144,23 +185,40 @@ fn load_materials() -> Materials {
                 depth_write: true,
                 ..Default::default()
             },
-            uniforms: vec![
-                UniformDesc::new("u_camera_pos", UniformType::Float3),
-                UniformDesc::new("u_sun_dir", UniformType::Float3),
-                UniformDesc::new("u_sun_color", UniformType::Float3),
-                UniformDesc::new("u_sky_color", UniformType::Float3),
-                UniformDesc::new("u_ground_color", UniformType::Float3),
-                UniformDesc::new("u_fog_color", UniformType::Float3),
-                UniformDesc::new("u_fog_density", UniformType::Float1),
-                UniformDesc::new("u_water_level", UniformType::Float1),
-                UniformDesc::new("u_underwater", UniformType::Float1),
-                UniformDesc::new("u_exposure", UniformType::Float1),
-                UniformDesc::new("u_time", UniformType::Float1),
-            ],
-            textures: vec![],
+            uniforms: terrain_uniforms(),
+            textures: vec!["u_atlas".to_string(), "u_shadow".to_string()],
         },
     )
     .expect("terrain shader failed to compile");
+    let atlas_texture = atlas::build_material_atlas();
+    terrain.set_texture("u_atlas", atlas_texture.clone());
+    // The shadow map is packed into the colour target (RGBA8). Sampling a
+    // depth attachment is not portable across GL/GLES backends, so depth is
+    // encoded as 24-bit RGBA instead.
+    shadow_target.texture.set_filter(FilterMode::Nearest);
+    terrain.set_texture("u_shadow", shadow_target.texture.clone());
+
+    // Same shader and lighting, but double-sided so single-triangle grass
+    // blades are visible from both sides.
+    let grass = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/grass.vert"),
+            fragment: include_str!("../shaders/terrain.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                ..Default::default()
+            },
+            uniforms: terrain_uniforms(),
+            textures: vec!["u_atlas".to_string(), "u_shadow".to_string()],
+        },
+    )
+    .expect("grass shader failed to compile");
+    grass.set_texture("u_atlas", atlas_texture);
+    grass.set_texture("u_shadow", shadow_target.texture.clone());
 
     let water = load_material(
         ShaderSource::Glsl {
@@ -328,13 +386,92 @@ fn load_materials() -> Materials {
     )
     .expect("lava shader failed to compile");
 
+    let shadow = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/shadow.vert"),
+            fragment: include_str!("../shaders/shadow.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                alpha_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Zero,
+                    BlendFactor::One,
+                )),
+                ..Default::default()
+            },
+            uniforms: vec![],
+            textures: vec![],
+        },
+    )
+    .expect("shadow shader failed to compile");
+
+    let vignette = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/vignette.vert"),
+            fragment: include_str!("../shaders/vignette.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Nothing,
+                depth_test: Comparison::Always,
+                depth_write: false,
+                color_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Value(BlendValue::SourceAlpha),
+                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
+                )),
+                alpha_blend: Some(BlendState::new(
+                    Equation::Add,
+                    BlendFactor::Zero,
+                    BlendFactor::One,
+                )),
+                ..Default::default()
+            },
+            uniforms: vec![UniformDesc::new("u_strength", UniformType::Float1)],
+            textures: vec![],
+        },
+    )
+    .expect("vignette shader failed to compile");
+
+    let shadow_depth = load_material(
+        ShaderSource::Glsl {
+            vertex: include_str!("../shaders/shadow_pass.vert"),
+            fragment: include_str!("../shaders/shadow_pass.frag"),
+        },
+        MaterialParams {
+            pipeline_params: PipelineParams {
+                cull_face: CullFace::Back,
+                depth_test: Comparison::Less,
+                depth_write: true,
+                ..Default::default()
+            },
+            uniforms: vec![],
+            textures: vec![],
+        },
+    )
+    .expect("shadow pass shader failed to compile");
+
     Materials {
         terrain,
+        grass,
         water,
         water_sim,
         sky,
         splash,
         lava,
+        shadow,
+        vignette,
+        shadow_target,
+        shadow_depth,
     }
 }
 
@@ -1603,7 +1740,7 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
         ]
     };
     // Bark is a little deeper and greyer than planks.
-    let wood = u8c(Substance::Wood.base_color() * 0.80);
+    let wood = u8c(Substance::Wood.base_color() * 0.92);
     let leaf = Substance::Leaves.base_color();
 
     let base = vec3(tree.x, tree.ground - 0.5, tree.z);
@@ -1646,17 +1783,19 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
     }
 
     for (ti, tip) in tips.iter().enumerate() {
-        let clusters = if ti == 0 { 5 } else { 3 };
+        // Many small clusters read as leaves; a few big spheres read as a
+        // plastic blob. Keep the clusters smaller and more numerous.
+        let clusters = if ti == 0 { 10 } else { 6 };
         for _ in 0..clusters {
             let c = *tip
                 + vec3(
-                    (rnd() - 0.5) * 2.2,
-                    (rnd() - 0.25) * 1.2,
-                    (rnd() - 0.5) * 2.2,
+                    (rnd() - 0.5) * 2.6,
+                    (rnd() - 0.25) * 1.5,
+                    (rnd() - 0.5) * 2.6,
                 );
-            let r = 0.55 + rnd() * 0.55;
-            let radii = vec3(r, r * (0.78 + rnd() * 0.28), r);
-            let tint = 0.80 + rnd() * 0.40;
+            let r = 0.40 + rnd() * 0.42;
+            let radii = vec3(r, r * (0.76 + rnd() * 0.30), r);
+            let tint = 0.72 + rnd() * 0.46;
             let col = u8c(leaf * tint);
             let start = vertices.len();
             push_ellipsoid(
@@ -1672,6 +1811,102 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
             );
             for v in &mut vertices[start..] {
                 v.normal.w = 8.0;
+            }
+        }
+    }
+
+    Mesh {
+        vertices,
+        indices,
+        texture: Some(texture.clone()),
+    }
+}
+
+fn shadow_vertex(pos: Vec3, alpha: f32) -> Vertex {
+    Vertex {
+        position: pos,
+        uv: vec2(0.0, 0.0),
+        color: [0, 0, 0, (alpha.clamp(0.0, 1.0) * 255.0) as u8],
+        normal: vec4(0.0, 1.0, 0.0, 0.0),
+    }
+}
+
+/// Soft contact shadows under trees and built pieces. This is not a shadow
+/// map: it is a cheap grounded decal that follows the terrain height, which
+/// removes the "floating object" look without an extra render pass.
+fn build_shadow_mesh(
+    world: &World,
+    structures: &[Structure],
+    tree_alive: &[bool],
+    texture: &Texture2D,
+) -> Mesh {
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u16> = Vec::new();
+    let tau = std::f32::consts::TAU;
+
+    for (i, tree) in world.trees.iter().enumerate() {
+        if !tree_alive.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let ground = world.surface_height(tree.x, tree.z);
+        if ground < world.params.sea_level + 0.2 {
+            continue;
+        }
+        let radius = (1.0 + tree.radius * 2.0).clamp(1.0, 2.1);
+        let segments = 18u16;
+        let center = vertices.len() as u16;
+        vertices.push(shadow_vertex(
+            vec3(tree.x, ground + 0.045, tree.z),
+            0.12,
+        ));
+        for s in 0..=segments {
+            let a = s as f32 / segments as f32 * tau;
+            let x = tree.x + a.cos() * radius;
+            let z = tree.z + a.sin() * radius;
+            let y = world.surface_height(x, z);
+            vertices.push(shadow_vertex(vec3(x, y + 0.05, z), 0.0));
+        }
+        for s in 0..segments {
+            indices.extend_from_slice(&[
+                center,
+                center + 1 + s,
+                center + 2 + s,
+            ]);
+        }
+    }
+
+    for s in structures {
+        if s.shape == PieceShape::Box && s.half.y > 1.0 {
+            // Tall wall pieces cast a full shadow map shadow in an ideal
+            // renderer; a ground decal under them only adds noise.
+            continue;
+        }
+        let quarter = (s.yaw / std::f32::consts::FRAC_PI_2).round() as i32;
+        let half = if quarter.rem_euclid(2) == 1 {
+            vec3(s.half.z, s.half.y, s.half.x)
+        } else {
+            s.half
+        };
+        let hx = half.x + 0.25;
+        let hz = half.z + 0.25;
+        let mut grid = [[0u16; 3]; 3];
+        for (iz, vz) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
+            for (ix, vx) in [-1.0f32, 0.0, 1.0].iter().enumerate() {
+                let x = s.center.x + vx * hx;
+                let z = s.center.z + vz * hz;
+                let y = world.surface_height(x, z) + 0.04;
+                let alpha = if *vx == 0.0 && *vz == 0.0 { 0.08 } else { 0.0 };
+                grid[iz][ix] = vertices.len() as u16;
+                vertices.push(shadow_vertex(vec3(x, y, z), alpha));
+            }
+        }
+        for iz in 0..2 {
+            for ix in 0..2 {
+                let a = grid[iz][ix];
+                let b = grid[iz][ix + 1];
+                let c = grid[iz + 1][ix];
+                let d = grid[iz + 1][ix + 1];
+                indices.extend_from_slice(&[a, c, b, b, c, d]);
             }
         }
     }
@@ -1812,6 +2047,9 @@ struct Game {
     piece_rotation: i32,
     structures: Vec<Structure>,
     structure_mesh: Mesh,
+    shadow_mesh: Mesh,
+    grass_mesh: Mesh,
+    grass_center: Vec3,
     fluid_sims: Vec<FluidSim>,
     wheel_open: bool,
     third_person: bool,
@@ -1891,6 +2129,8 @@ impl Game {
         show_mouse(false);
         set_cursor_grab(true);
 
+        let shadow_mesh = build_shadow_mesh(&world, &[], &tree_alive, texture);
+
         Self {
             world,
             meshes,
@@ -1924,6 +2164,13 @@ impl Game {
                 indices: Vec::new(),
                 texture: Some(texture.clone()),
             },
+            shadow_mesh,
+            grass_mesh: Mesh {
+                vertices: Vec::new(),
+                indices: Vec::new(),
+                texture: Some(texture.clone()),
+            },
+            grass_center: vec3(1.0e9, 0.0, 1.0e9),
             fluid_sims: Vec::new(),
             wheel_open: false,
             third_person: start_third_person,
@@ -2464,11 +2711,44 @@ impl Game {
             );
         }
 
+        // Material 20 means "avatar": use vertex colour only, no terrain
+        // texture. Otherwise the skin and clothes would sample the dirt tile.
+        for v in &mut vertices {
+            v.normal.w = 20.0;
+        }
         Mesh {
             vertices,
             indices,
             texture: Some(self.texture.clone()),
         }
+    }
+
+    fn rebuild_shadows(&mut self) {
+        self.shadow_mesh = build_shadow_mesh(
+            &self.world,
+            &self.structures,
+            &self.tree_alive,
+            &self.texture,
+        );
+    }
+
+    fn update_grass(&mut self, texture: &Texture2D, enabled: bool) {
+        if !enabled {
+            if !self.grass_mesh.vertices.is_empty() {
+                self.grass_mesh.vertices.clear();
+                self.grass_mesh.indices.clear();
+                self.grass_center = vec3(1.0e9, 0.0, 1.0e9);
+            }
+            return;
+        }
+        let dx = self.player.pos.x - self.grass_center.x;
+        let dz = self.player.pos.z - self.grass_center.z;
+        if dx * dx + dz * dz < 12.0 && !self.grass_mesh.vertices.is_empty() {
+            return;
+        }
+        self.grass_center = self.player.pos;
+        self.grass_mesh =
+            grass::build_grass_mesh(&self.world, self.player.pos, 16.0, texture);
     }
 
     fn rebuild_structures(&mut self) {
@@ -2503,6 +2783,7 @@ impl Game {
             indices,
             texture: Some(self.texture.clone()),
         };
+        self.rebuild_shadows();
     }
 
     fn place_piece(&mut self, hit: &world::RayHit, inventory: &mut Inventory) {
@@ -2631,6 +2912,7 @@ impl Game {
         self.world.trees.push(tree);
         self.tree_meshes.push(mesh);
         self.tree_alive.push(true);
+        self.rebuild_shadows();
         self.notify("Arbol plantado");
         self.place_cooldown = 0.35;
     }
@@ -3357,6 +3639,7 @@ impl Game {
             self.update_play(dt, settings, inventory, texture);
         }
 
+        self.update_grass(texture, settings.grass);
         self.stream_meshes(settings);
         self.update_water_fx(dt);
         self.update_fluid_sims(dt);
@@ -3558,6 +3841,7 @@ impl Game {
                     .unwrap_or(false);
                 if !terrain_blocked {
                     self.tree_alive[ti] = false;
+                    self.rebuild_shadows();
                     inventory.add(Substance::Wood, 6);
                     inventory.add(Substance::Leaves, 2);
                     self.notify("Arbol talado: +6 Madera, +2 Hojas");
@@ -3691,6 +3975,8 @@ impl Game {
     }
 
     fn mark_dirty(&mut self, min: Vec3, max: Vec3) {
+        // Rebuild the local grass patch so blades do not float over an edit.
+        self.grass_center = vec3(1.0e9, 0.0, 1.0e9);
         for sim in &mut self.fluid_sims {
             sim.invalidate(min, max);
         }
@@ -3812,6 +4098,94 @@ impl Game {
         draw_rectangle(0.0, 0.0, sw, sh, WHITE);
         gl_use_default_material();
 
+        // ---- Directional shadow map -----------------------------------
+        let radius_m = settings.render_distance as f32 * CHUNK_SIZE as f32 + 30.0;
+        let radius2 = radius_m * radius_m;
+        let daylight = (1.0 - sky.night).clamp(0.0, 1.0);
+        let shadow_strength = if !settings.shadows
+            || std::env::var("AETHERIA_NOSHADOW").is_ok()
+        {
+            0.0
+        } else {
+            daylight * 0.68
+        };
+        let light_dir = vec3(
+            sky.light_dir.x,
+            sky.light_dir.y.max(0.20),
+            sky.light_dir.z,
+        )
+        .normalize_or_zero();
+        let shadow_center = eye + forward * 30.0;
+        let shadow_half = 64.0f32;
+        let shadow_radius2 = (shadow_half + 14.0) * (shadow_half + 14.0);
+        let light_pos = shadow_center + light_dir * 150.0;
+        let light_up = if light_dir.y.abs() > 0.96 {
+            vec3(0.0, 0.0, 1.0)
+        } else {
+            vec3(0.0, 1.0, 0.0)
+        };
+        let light_vp = Mat4::orthographic_rh_gl(
+            -shadow_half,
+            shadow_half,
+            -shadow_half,
+            shadow_half,
+            0.1,
+            400.0,
+        ) * Mat4::look_at_rh(light_pos, shadow_center, light_up);
+
+        if shadow_strength > 0.01 {
+            let shadow_cam = Camera3D {
+                position: light_pos,
+                target: shadow_center,
+                up: light_up,
+                fovy: shadow_half * 2.0,
+                aspect: Some(1.0),
+                projection: Projection::Orthographics,
+                render_target: Some(materials.shadow_target.clone()),
+                viewport: None,
+                z_near: 0.1,
+                z_far: 400.0,
+            };
+            set_camera(&shadow_cam);
+            // White unpacks to depth > 1, i.e. "nothing occludes here".
+            clear_background(Color::new(1.0, 1.0, 1.0, 1.0));
+            gl_use_material(&materials.shadow_depth);
+            for (coord, parts) in &self.meshes {
+                let center = coord.as_vec3() * CHUNK_SIZE as f32
+                    + vec3(
+                        CHUNK_SIZE as f32 * 0.5,
+                        CHUNK_SIZE as f32 * 0.5,
+                        CHUNK_SIZE as f32 * 0.5,
+                    );
+                if (center - eye).length_squared() > shadow_radius2 {
+                    continue;
+                }
+                for mesh in parts {
+                    draw_mesh(mesh);
+                }
+            }
+            for (i, (tree, mesh)) in self
+                .world
+                .trees
+                .iter()
+                .zip(self.tree_meshes.iter())
+                .enumerate()
+            {
+                if !self.tree_alive.get(i).copied().unwrap_or(false) {
+                    continue;
+                }
+                if (vec3(tree.x, tree.ground, tree.z) - eye).length_squared()
+                    <= shadow_radius2
+                {
+                    draw_mesh(mesh);
+                }
+            }
+            if !self.structure_mesh.vertices.is_empty() {
+                draw_mesh(&self.structure_mesh);
+            }
+            set_default_camera();
+        }
+
         // ---- 3D world -------------------------------------------------
         let camera = Camera3D {
             position: eye,
@@ -3827,28 +4201,37 @@ impl Game {
         };
         set_camera(&camera);
 
+        let set_terrain_uniforms = |m: &Material| {
+            m.set_uniform("u_camera_pos", eye);
+            m.set_uniform("u_sun_dir", sky.light_dir);
+            m.set_uniform("u_sun_color", sky.sun_color);
+            m.set_uniform("u_sky_color", sky.sky_color);
+            m.set_uniform("u_ground_color", sky.ground_color);
+            m.set_uniform("u_fog_color", sky.fog_color);
+            m.set_uniform(
+                "u_fog_density",
+                settings.fog * if sky.underwater { 2.4 } else { 1.0 },
+            );
+            m.set_uniform("u_water_level", self.world.params.sea_level);
+            m.set_uniform(
+                "u_underwater",
+                if sky.underwater { 1.0f32 } else { 0.0f32 },
+            );
+            m.set_uniform("u_exposure", settings.exposure);
+            m.set_uniform("u_time", self.elapsed);
+            m.set_uniform("u_light_vp", light_vp);
+            m.set_uniform("u_shadow_strength", shadow_strength);
+            m.set_uniform(
+                "u_debug",
+                std::env::var("AETHERIA_SHADOWDEBUG")
+                    .ok()
+                    .and_then(|v| v.parse::<f32>().ok())
+                    .unwrap_or(0.0),
+            );
+        };
+        set_terrain_uniforms(&materials.terrain);
         gl_use_material(&materials.terrain);
-        materials.terrain.set_uniform("u_camera_pos", eye);
-        materials.terrain.set_uniform("u_sun_dir", sky.light_dir);
-        materials.terrain.set_uniform("u_sun_color", sky.sun_color);
-        materials.terrain.set_uniform("u_sky_color", sky.sky_color);
-        materials.terrain.set_uniform("u_ground_color", sky.ground_color);
-        materials.terrain.set_uniform("u_fog_color", sky.fog_color);
-        materials.terrain.set_uniform(
-            "u_fog_density",
-            settings.fog * if sky.underwater { 2.4 } else { 1.0 },
-        );
-        materials
-            .terrain
-            .set_uniform("u_water_level", self.world.params.sea_level);
-        materials
-            .terrain
-            .set_uniform("u_underwater", if sky.underwater { 1.0f32 } else { 0.0f32 });
-        materials.terrain.set_uniform("u_exposure", settings.exposure);
-        materials.terrain.set_uniform("u_time", self.elapsed);
 
-        let radius_m = settings.render_distance as f32 * CHUNK_SIZE as f32 + 30.0;
-        let radius2 = radius_m * radius_m;
         for (coord, parts) in &self.meshes {
             let center = coord.as_vec3() * CHUNK_SIZE as f32
                 + vec3(
@@ -3895,6 +4278,19 @@ impl Game {
         if self.third_person {
             let avatar = self.build_avatar_mesh();
             draw_mesh(&avatar);
+        }
+
+        // Local grass tufts. Double-sided material, same lighting as terrain.
+        if settings.grass && !self.grass_mesh.vertices.is_empty() {
+            set_terrain_uniforms(&materials.grass);
+            gl_use_material(&materials.grass);
+            draw_mesh(&self.grass_mesh);
+        }
+
+        // Soft contact shadows under trees and built pieces.
+        if !self.shadow_mesh.vertices.is_empty() {
+            gl_use_material(&materials.shadow);
+            draw_mesh(&self.shadow_mesh);
         }
 
         // ---- Lava ----------------------------------------------------
@@ -4006,6 +4402,59 @@ impl Game {
                 sh,
                 Color::new(0.03, 0.18, 0.22, 0.10),
             );
+        }
+
+        if std::env::var("AETHERIA_SHADOWVIEW").is_ok() {
+            draw_texture_ex(
+                &materials.shadow_target.texture,
+                12.0,
+                12.0,
+                WHITE,
+                DrawTextureParams {
+                    dest_size: Some(vec2(220.0, 220.0)),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Cinematic vignette. Cheap 2D overlay, no scene texture needed.
+        if settings.vignette {
+        let quad = Mesh {
+            vertices: vec![
+                Vertex {
+                    position: vec3(0.0, 0.0, 0.0),
+                    uv: vec2(0.0, 0.0),
+                    color: [255, 255, 255, 255],
+                    normal: vec4(0.0, 0.0, 1.0, 0.0),
+                },
+                Vertex {
+                    position: vec3(sw, 0.0, 0.0),
+                    uv: vec2(1.0, 0.0),
+                    color: [255, 255, 255, 255],
+                    normal: vec4(0.0, 0.0, 1.0, 0.0),
+                },
+                Vertex {
+                    position: vec3(sw, sh, 0.0),
+                    uv: vec2(1.0, 1.0),
+                    color: [255, 255, 255, 255],
+                    normal: vec4(0.0, 0.0, 1.0, 0.0),
+                },
+                Vertex {
+                    position: vec3(0.0, sh, 0.0),
+                    uv: vec2(0.0, 1.0),
+                    color: [255, 255, 255, 255],
+                    normal: vec4(0.0, 0.0, 1.0, 0.0),
+                },
+            ],
+            indices: vec![0, 1, 2, 0, 2, 3],
+            texture: None,
+        };
+        gl_use_material(&materials.vignette);
+        materials
+            .vignette
+            .set_uniform("u_strength", if sky.underwater { 0.78f32 } else { 0.52f32 });
+        draw_mesh(&quad);
+        gl_use_default_material();
         }
     }
 
@@ -5070,6 +5519,34 @@ impl Game {
             ui::TEXT_DIM,
         );
 
+        sy += 34.0;
+        let mut shadows = settings.shadows;
+        if self.ui.toggle(
+            Rect::new(left.x + 18.0, sy, sw, 32.0),
+            "SOMBRAS DIRECCIONALES",
+            &mut shadows,
+        ) {
+            settings.shadows = shadows;
+        }
+        sy += 44.0;
+        let mut grass = settings.grass;
+        if self.ui.toggle(
+            Rect::new(left.x + 18.0, sy, sw, 32.0),
+            "HIERBA Y MATORRALES",
+            &mut grass,
+        ) {
+            settings.grass = grass;
+        }
+        sy += 44.0;
+        let mut vignette = settings.vignette;
+        if self.ui.toggle(
+            Rect::new(left.x + 18.0, sy, sw, 32.0),
+            "VINETA CINEMATICA",
+            &mut vignette,
+        ) {
+            settings.vignette = vignette;
+        }
+
         let mut ty = right.y + 82.0;
         let mut third = self.third_person;
         if self.ui.toggle(
@@ -5263,6 +5740,9 @@ async fn main() {
     let texture = Texture2D::from_image(&Image::gen_image_color(1, 1, WHITE));
     let materials = load_materials();
     let mut settings = Settings::default();
+    if std::env::var("AETHERIA_FLAT").is_ok() {
+        settings.flat_world = true;
+    }
     if let Ok(v) = std::env::var("AETHERIA_DIST") {
         if let Ok(n) = v.parse::<i32>() {
             settings.render_distance = n.clamp(2, 10);

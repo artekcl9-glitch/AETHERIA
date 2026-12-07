@@ -19,6 +19,14 @@ uniform float u_underwater;
 uniform float u_exposure;
 uniform float u_time;
 
+// Procedural 4×4 material atlas generated at startup (see src/atlas.rs).
+uniform sampler2D u_atlas;
+// Directional shadow map rendered from the sun.
+uniform sampler2D u_shadow;
+uniform mat4 u_light_vp;
+uniform float u_shadow_strength;
+uniform float u_debug;
+
 float hash13(vec3 p) {
     p = fract(p * 0.1031);
     p += dot(p, p.yzx + 33.33);
@@ -44,6 +52,57 @@ float vnoise(vec3 p) {
     return mix(mix(nx00, nx10, f.y), mix(nx01, nx11, f.y), f.z);
 }
 
+vec2 tile_uv(float id, vec2 uv) {
+    float idx = clamp(id - 1.0, 0.0, 15.0);
+    vec2 cell = vec2(mod(idx, 4.0), floor(idx / 4.0));
+    vec2 f = fract(uv);
+    // Inset by 3% so linear filtering does not bleed into the next tile.
+    f = 0.03 + f * 0.94;
+    return (cell + f) * 0.25;
+}
+
+vec3 tri_detail(vec3 p, vec3 N, float id, float scale) {
+    vec3 w = abs(N);
+    w = pow(w, vec3(6.0));
+    w /= max(w.x + w.y + w.z, 1e-4);
+    vec3 x = texture2D(u_atlas, tile_uv(id, p.zy * scale)).rgb;
+    vec3 y = texture2D(u_atlas, tile_uv(id, p.xz * scale)).rgb;
+    vec3 z = texture2D(u_atlas, tile_uv(id, p.xy * scale)).rgb;
+    return x * w.x + y * w.y + z * w.z;
+}
+
+/// Expand the atlas detail around mid-grey so it actually reads in the final
+/// image instead of being swallowed by lighting.
+vec3 detail_contrast(vec3 s) {
+    return vec3(1.0) + (s - vec3(0.5)) * 1.55;
+}
+
+float unpack_depth(vec4 rgba) {
+    return dot(rgba, vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+}
+
+float shadow_factor(vec3 world) {
+    vec4 lp = u_light_vp * vec4(world, 1.0);
+    vec3 proj = lp.xyz / lp.w * 0.5 + 0.5;
+    if (proj.x < 0.002 || proj.x > 0.998 || proj.y < 0.002
+        || proj.y > 0.998 || proj.z > 1.0 || proj.z < 0.0) {
+        return 1.0;
+    }
+    // 3×3 PCF plus a depth bias kills acne and gives a soft edge.
+    float bias = 0.0018;
+    vec2 texel = vec2(1.0 / 2048.0);
+    float s = 0.0;
+    for (int y = -1; y <= 1; y++) {
+        for (int x = -1; x <= 1; x++) {
+            s += unpack_depth(
+                texture2D(u_shadow, proj.xy + vec2(float(x), float(y)) * texel)
+            );
+        }
+    }
+    s /= 9.0;
+    return (proj.z - bias > s) ? 0.0 : 1.0;
+}
+
 void main() {
     vec3 N = normalize(v_normal);
     vec3 V = normalize(u_camera_pos - v_world);
@@ -56,7 +115,19 @@ void main() {
     float grain = vnoise(v_world * 0.9) - 0.5;
     float fine = vnoise(v_world * 4.7 + 17.0) - 0.5;
     float micro = vnoise(v_world * 14.0 + 3.0) - 0.5;
-    albedo *= 1.0 + grain * 0.36 + fine * 0.18 + micro * 0.08;
+    albedo *= 1.0 + grain * 0.16 + fine * 0.07 + micro * 0.03;
+
+    // Real per-material texture detail from the generated atlas.
+    if (mat > 0.5 && mat < 11.5) {
+        float fade = 1.0 - smoothstep(22.0, 95.0, v_dist);
+        vec3 d1 = detail_contrast(tri_detail(v_world, N, mat, 2.05));
+        vec3 d2 = detail_contrast(tri_detail(v_world, N, mat, 6.10));
+        vec3 d3 = detail_contrast(tri_detail(v_world, N, mat, 13.0));
+        vec3 det = mix(vec3(1.0), d1, 0.82);
+        det *= mix(vec3(1.0), d2, 0.26);
+        det *= mix(vec3(1.0), d3, 0.12);
+        albedo *= mix(vec3(1.0), det, fade);
+    }
 
     // Broad grass patches plus a cheap procedural normal so even the flat
     // plain reads as a rough, uneven surface instead of a plastic plane.
@@ -114,7 +185,12 @@ void main() {
     float ao = mix(0.42, 1.0, v_color.a);
     vec3 ambient = hemi * (0.42 + 0.20 * max(N.y, 0.0)) * ao;
     ambient += vec3(0.075, 0.082, 0.095) * ao;
-    vec3 direct = u_sun_color * ndl * (0.85 + 0.15 * wrap) * mix(0.62, 1.0, ao);
+
+    float shade = 1.0;
+    if (u_shadow_strength > 0.001) {
+        shade = mix(1.0, shadow_factor(v_world), u_shadow_strength);
+    }
+    vec3 direct = u_sun_color * ndl * (0.85 + 0.15 * wrap) * mix(0.62, 1.0, ao) * shade;
 
     float spec_power = 38.0;
     float spec_amount = 0.025;
@@ -132,7 +208,7 @@ void main() {
         spec_amount = 0.018;
     }
     vec3 H = normalize(L + V);
-    vec3 specular = u_sun_color * pow(max(dot(N, H), 0.0), spec_power) * spec_amount * ndl;
+    vec3 specular = u_sun_color * pow(max(dot(N, H), 0.0), spec_power) * spec_amount * ndl * shade;
 
     vec3 emission = vec3(0.0);
     if (mat > 8.5 && mat < 9.5) {
@@ -156,5 +232,22 @@ void main() {
     color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
     color = pow(max(color, vec3(0.0)), vec3(1.0 / 2.2));
 
+    if (u_debug > 0.5) {
+        if (u_debug > 1.5) {
+            vec4 lp = u_light_vp * vec4(v_world, 1.0);
+            vec3 proj = lp.xyz / lp.w * 0.5 + 0.5;
+            if (u_debug < 2.5) {
+                gl_FragColor = vec4(proj.x, proj.y, proj.z, 1.0);
+            } else {
+                gl_FragColor = vec4(
+                    vec3(unpack_depth(texture2D(u_shadow, proj.xy))),
+                    1.0
+                );
+            }
+            return;
+        }
+        gl_FragColor = vec4(vec3(shade), 1.0);
+        return;
+    }
     gl_FragColor = vec4(color, 1.0);
 }

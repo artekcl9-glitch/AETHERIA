@@ -256,14 +256,10 @@ impl<'a> MeshBuilder<'a> {
             }
         }
 
-        // Cheap ambient occlusion: if the "outward" direction is still solid
-        // this vertex sits under an overhang or inside a cave.
-        let outward = self.world.density_at(pos + normal * 0.9);
-        let ao = if outward > 0.0 {
-            (1.0 - (outward * 0.5).min(0.6)).clamp(0.35, 1.0)
-        } else {
-            1.0
-        };
+        // Baked ambient occlusion. Besides checking straight out (overhangs,
+        // cave ceilings), probe the tangent plane so wall corners and narrow
+        // crevices darken instead of reading as flat lit surfaces.
+        let ao = vertex_ao(self.world, pos, normal);
 
         let color = terrain_color(self.world, substance, pos, normal);
         let col = [
@@ -353,6 +349,41 @@ impl<'a> MeshBuilder<'a> {
             _ => {}
         }
     }
+}
+
+/// Baked ambient occlusion for one mesh vertex.
+///
+/// Five density probes is deliberately cheap: this runs for every generated
+/// vertex, and the world is streamed in chunks. The result darkens cave
+/// ceilings, overhangs and concave corners without needing a screen-space
+/// pass.
+fn vertex_ao(world: &World, pos: Vec3, normal: Vec3) -> f32 {
+    let mut occ = 0.0f32;
+    let mut weight = 0.0f32;
+
+    // Straight out: an overhang or a cave roof above this surface.
+    let out = world.density_at(pos + normal * 0.85);
+    occ += 0.9 * (out * 0.9).clamp(0.0, 1.0);
+    weight += 0.9;
+
+    // Tangent plane: nearby walls and corners.
+    let up = if normal.y.abs() < 0.9 {
+        vec3(0.0, 1.0, 0.0)
+    } else {
+        vec3(1.0, 0.0, 0.0)
+    };
+    let tangent = normal.cross(up).normalize_or_zero();
+    let bitangent = normal.cross(tangent).normalize_or_zero();
+    for dir in [tangent, -tangent, bitangent, -bitangent] {
+        let p = pos + normal * 0.15 + dir * 0.85;
+        if world.density_at(p) > 0.0 {
+            occ += 0.55;
+        }
+        weight += 0.55;
+    }
+
+    let occlusion = (occ / weight.max(1e-4)).clamp(0.0, 1.0);
+    (1.0 - occlusion * 0.78).clamp(0.34, 1.0)
 }
 
 fn terrain_color(world: &World, substance: Substance, p: Vec3, normal: Vec3) -> Vec3 {

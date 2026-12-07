@@ -6,6 +6,8 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 
 El terreno sigue siendo orgánico, pero para **construir casas** hay herramientas de bloque de 1 m, tejado inclinado y paredes/pisos rectos, con madera de tablones y uniones limpias.
 
+La build **0.4.0-visual** añade un pipeline visual completo sin assets externos: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica. Todo se puede desactivar en **Ajustes → Gráficos** si hace falta rendimiento.
+
 ![Vista del mundo natural](docs/mundo-dia.png)
 
 > **Mundo natural por defecto.** El modo plano sigue disponible como opción de
@@ -24,14 +26,20 @@ El terreno sigue siendo orgánico, pero para **construir casas** hay herramienta
 - **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** y **obsidiana** (mezcla según profundidad de lava y posición), y los fluidos se retiran de ese punto.
 - **Árboles realistas y talables**: troncos, ramas y racimos de hojas modelados con mallas suaves de más polígonos. Se pueden **minar con clic izquierdo** para obtener Madera/Hojas y **plantar** con la herramienta Arbol y clic derecho.
 - **Más polígonos y detalle**: el terreno subdivide aproximadamente un 66% de sus triángulos para suavizar siluetas e iluminación; los árboles usan más segmentos.
-- **Madera de tablones**: las piezas de madera usan un material propio con tablas horizontales, juntas oscuras, veta y tono por tabla. No es una textura externa: se calcula en el shader con la posición del mundo.
+- **Atlas de materiales procedural**: se genera al arrancar un atlas 4×4 (512×512) con tierra, hierba, piedra, arena, nieve, arcilla, corteza, hojas, cristal, obsidiana y tablones. El shader lo muestrea en **triplanar** (proyección X/Y/Z) para que no haya costuras ni UVs estiradas.
+- **Oclusión ambiental horneada**: cada vértice del terreno sondea el campo de densidad en cinco direcciones y oscurece cuevas, aleros y esquinas interiores.
+- **Sombras direccionales**: un *shadow map* de 2048² desde el sol con filtrado PCF 3×3. Los árboles, el terreno y las piezas proyectan y reciben sombra. Se puede desactivar en Gráficos.
+- **Hierba animada**: matas de hierba de doble cara alrededor del jugador, con viento en el vertex shader y altura degradada en el borde del parche. Se puede desactivar.
+- **Sombras de contacto**: discos suaves bajo árboles y piezas para que nada parezca flotar cuando las sombras direccionales están apagadas.
+- **Viñeta y atmósfera**: oscurecimiento cinematográfico de bordes, activable desde Gráficos.
+- **Madera de tablones**: las piezas de madera usan el tile de tablones del atlas más un patrón de tablas, juntas y veta por tabla. No hay texturas externas: todo se genera en código.
 - **Pincel restringido**: Madera y Hojas no se colocan con el pincel esférico (quedaban como bolas raras). Se construyen con Bloque/Tejado/Pared/Piso o se plantan como árbol.
 - **Agua sin mosaico**: las ondulaciones usan ruido continuo, no una rejilla de hashes; las láminas grandes ya no muestran cuadros.
 - **Rueda de herramientas** (`G`): menú circular de 6 sectores con Pincel, Bloque, Tejado, Pared, Piso y Arbol. Las cubetas de agua/lava quedan solo en el inventario.
 - **Todos los items son infinitos por ahora** (modo de prueba): la hotbar y el inventario muestran `inf`; más adelante se les pondrán límites y costes.
 - **Inventario de 10 espacios**: teclas `1`…`9` y `0` (el `0` es el décimo espacio). Incluye tierra, hierba, piedra, arena, nieve, arcilla, madera, hojas, cristal y obsidiana.
 - **Pantalla de inventario** (`E`): los 10 espacios de materia en grande, más la sección de herramientas **Pincel / Bloque / Tejado / Pared / Piso / Arbol / Cubeta de agua / Cubeta de lava**, con tarjetas y contadores.
-- **Menú de ajustes** (`Tab` / `Esc`): panel con pestañas **MUNDO**, **GRAFICOS** y **JUEGO**, secciones, tarjetas y controles agrupados; sin guardado ni menú de inicio todavía.
+- **Menú de ajustes** (`Tab` / `Esc`): panel con pestañas **MUNDO**, **GRAFICOS** y **JUEGO**, secciones, tarjetas y controles agrupados. En Gráficos están los interruptores de **SOMBRAS DIRECCIONALES**, **HIERBA Y MATORRALES** y **VIÑETA CINEMATICA**.
 - **Jugador visible con cámara en tercera persona**: un avatar suave (cabeza, torso, brazos y piernas con animación al caminar) y cámara por encima del hombro. Por ahora el juego arranca en **primera persona**; `F5` activa la tercera persona con el avatar.
 - Física de jugador con colisiones contra el campo de densidad, salto, sprint, natación y vuelo.
 - **Agua con volumen real**: el agua solo se dibuja donde existe. Un agujero seco ya no muestra agua aunque baje por debajo del nivel del mar; si el hueco conecta de verdad con el mar, el agua se drena hacia él, lo rellena y salpica.
@@ -49,6 +57,8 @@ El terreno sigue siendo orgánico, pero para **construir casas** hay herramienta
 ![Rueda de herramientas](docs/rueda.png)
 
 ![Menú de control del mundo](docs/menu-mundo.png)
+
+![Ajustes de gráficos: sombras, hierba y viñeta](docs/menu-graficos.png)
 
 ![Inventario de 10 espacios + herramientas y fluidos](docs/inventario.png)
 
@@ -161,7 +171,11 @@ voxel-realms/
 - Los arboles se pueden talar con un raycast contra tronco/copa y volver a plantar con la herramienta Arbol; cada arbol conserva su propia malla.
 - El mallado del terreno subdivide 2 de cada 3 triángulos por su arista más larga, interpolando posición, normal y color. Eso añade ~66% de polígonos sin cambiar la forma.
 - Madera y Hojas tienen `can_brush = false`: el pincel esférico no las coloca; se usan en piezas rectas o en árboles.
-- El shader de madera añade veta vertical procedural; los troncos usan cilindros de 14 lados y el follaje elipsoides de 12×20.
+- `src/atlas.rs` genera el atlas procedural en CPU (ruido periódico y patrones por material). `terrain.frag` lo muestrea con proyección triplanar y un factor de contraste; a distancia se atenúa para evitar aliasing.
+- `src/grass.rs` genera matas de hierba alrededor del jugador (radio 16 m) y las reconstruye al moverse más de ~3.5 m o al editar el terreno. El viento se hace en `shaders/grass.vert` usando `texcoord.x` como factor de altura.
+- La sombra direccional se renderiza en `shadow_pass.vert/.frag` a un `RenderTarget` de 2048². La profundidad se empaqueta en RGBA8 para poder muestrearla como textura normal (más portable que un depth attachment); `terrain.frag` la compara con PCF 3×3.
+- El AO de `mesher.rs` (`vertex_ao`) hace 5 sondeos de densidad por vértice y se hornea en el canal alfa del color.
+- Los troncos usan cilindros de 14 lados y el follaje elipsoides de 12×20.
 - La **rueda** de herramientas es un menú radial de 6 sectores (Pincel, Bloque, Tejado, Pared, Piso, Arbol); el ratón elige la herramienta y `G`/`Esc` lo cierran.
 - Los bloques se alinean a una rejilla de 0.5 m y se dibujan con un 0.2% de solape para ocultar las caras internas y evitar el *z-fighting* entre bloques apilados.
 - El tejado es un prisma triangular (`PieceShape::Wedge`) con colisión AABB; `R` lo gira en pasos de 90° para formar tejados a dos aguas y rampas.
@@ -171,7 +185,7 @@ voxel-realms/
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.3.0-build`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.4.0-visual`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -202,6 +216,9 @@ actual antes de abrirlo.
 - `cargo test --release`: 7 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón y tres de agua).
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
 - Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.
+- **Pipeline visual 0.4** comprobado en capturas: atlas procedural visible en hierba, arena, piedra y madera; sombras de árboles y casa sobre el terreno; hierba con viento; viñeta; y los tres interruptores de Gráficos funcionando.
+- El shadow map empaqueta la profundidad en RGBA8 y usa PCF 3×3; se verificó con una vista de depuración (`AETHERIA_SHADOWVIEW=1`) y un modo de sombra plana (`AETHERIA_SHADOWDEBUG=1`).
+- Rendimiento de referencia en software (llvmpipe, 1280×720): ~10–16 FPS con sombras y hierba, ~22 FPS con ambas desactivadas. En GPU dedicada el coste del shadow map es mucho menor; el usuario puede apagar sombras/hierba desde Gráficos.
 
 ## Licencia
 

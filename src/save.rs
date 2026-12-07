@@ -260,6 +260,11 @@ impl SaveGame {
                 },
                 dirty: true,
             };
+            for i in 0..SIM_N * SIM_N {
+                if sim.depth[i] > 0.004 && sim.floor[i].is_nan() {
+                    sim.ensure_floor(&game.world, i);
+                }
+            }
             sim.rebuild_mesh(&game.texture);
             sim.dirty = false;
             game.fluid_sims.push(sim);

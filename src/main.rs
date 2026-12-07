@@ -33,7 +33,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.7.2-agua";
+const GAME_BUILD: &str = "0.7.3-agua";
 
 // Finite bucket charges. The world sea stays as landscape water, but the
 // player bucket is a finite tool that refills by standing in water.
@@ -955,7 +955,7 @@ impl BuildTool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum FluidKind {
     Water,
     Lava,
@@ -1224,10 +1224,15 @@ impl FluidSim {
         for _ in 0..iters {
             let mut changed = false;
             for i in 0..SIM_N * SIM_N {
+                // A finite bucket pour can be thinner than min_depth in every
+                // cell. It must still get a valid floor or its mesh vertices
+                // become NaN and the water is invisible.
+                if self.depth[i] > 0.004 && self.floor[i].is_nan() {
+                    self.ensure_floor(world, i);
+                }
                 if !self.active[i] || self.depth[i] <= min_depth {
                     continue;
                 }
-                self.ensure_floor(world, i);
                 let x = i % SIM_N;
                 let z = i / SIM_N;
                 let surf = self.floor[i] + self.depth[i];
@@ -3561,6 +3566,15 @@ impl Game {
                 2.4,
                 false,
             );
+        }
+        if std::env::var("AETHERIA_FLUIDDEBUG").is_ok() {
+            let sum: f32 = self
+                .fluid_sims
+                .iter()
+                .filter(|sim| sim.kind == kind)
+                .flat_map(|sim| sim.depth.iter())
+                .sum();
+            println!("pour {:?} at {:?} depth_sum {:.3}", kind, center, sum);
         }
         self.notify(match kind {
             FluidKind::Water => "Cubeta de agua vertida",

@@ -13,7 +13,7 @@ razonable.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.7.2-agua**.
+- Última build visible en pantalla: **BUILD 0.7.3-agua**.
 - `cargo test --release`: 15 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
@@ -184,6 +184,12 @@ Ya implementado:
   `update_bucket_refill` al sumergirse; la lava no. El save v2 guarda cargas y
   los `FluidSim` (ox/oz/depth/floor); los saves v1 cargan con valores por
   defecto y sin fluidos locales.
+- **Fix 0.7.3 (agua invisible)**: con 1,2 m³ por vertido la profundidad por
+  celda queda por debajo de `min_depth`; el `step` antiguo hacía `continue`
+  antes de `ensure_floor`, así que `floor` seguía a `NaN` y los vértices de la
+  malla eran `NaN`. Ahora `step` calcula el suelo de toda celda con agua > 4 mm
+  y la alineación de carga también lo hace antes de remallar. Los charcos/lava
+  se ven desde el primer vertido.
 
 Lo que aún falta:
 

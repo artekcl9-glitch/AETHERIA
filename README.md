@@ -12,6 +12,8 @@ La build **0.6.0-juego** añadió la capa de juego: **menú de inicio** con Nuev
 
 La build **0.7.0-mundo** añade contenido de mundo: **biomas** (llanura, bosque, desierto, nieve, montaña y playa), **ríos y canales** que se llenan con el agua del mar, **picos nevados**, **ruinas de piedra** horneadas en el terreno, **rocas y afloramientos de cristal**, y **vetas de cristal/obsidiana** bajo tierra. Todo se genera de forma determinista a partir de la semilla.
 
+La build **0.7.1-agua** corrige la interacción con el agua natural: la **lava vertida en mar/ríos se solidifica** al instante; el agua de cubeta vertida en el mar/río se **funde** con el agua natural; los contactos agua-lava eliminan los fluidos y partículas locales, dejan **piedra** (obsidiana solo en lava profunda) y generan **vapor**; y el terreno construido dentro del agua seca las columnas anegadas para que la lámina no quede atravesada.
+
 ![Vista del mundo natural: biomas, río, nieve y ruinas](docs/mundo-dia.png)
 
 ![Ruina de piedra con puerta y pico nevado al fondo](docs/ruinas.png)
@@ -41,7 +43,9 @@ La build **0.7.0-mundo** añade contenido de mundo: **biomas** (llanura, bosque,
 - **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Bloque**, **Losa**, **Escalera**, **Tejado**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia sección. Usan la materia seleccionada, tienen vista previa y colisión.
 - **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
 - **Cubeta de lava con física**: usa la misma simulación que el agua, pero es más viscosa: fluye más despacio, se extiende menos y queda más espesa. Tiene shader propio de vetas incandescentes.
-- **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** y **obsidiana** (mezcla según profundidad de lava y posición), y los fluidos se retiran de ese punto.
+- **Agua + lava**: cuando ambas se tocan, la zona de contacto se convierte en **piedra** (u **obsidiana** si la lava es profunda), se retiran los fluidos y partículas locales, se secan las columnas de agua natural que la piedra atraviesa y se genera **vapor**. 
+- **Lava en el mar/río**: verter lava sobre agua natural **no crea una cubeta flotante**: se solidifica inmediatamente en una plataforma de piedra. La lava que fluye desde la orilla también se solidifica al entrar en una columna mojada, aunque su superficie quede por encima del agua.
+- **Agua de cubeta en el mar/río**: se **fusiona** con el agua natural en vez de crear una segunda lámina local; si se vierte en tierra, la simulación local sigue funcionando y se seca al llegar al mar.
 - **Árboles realistas y talables**: troncos, ramas y racimos de hojas modelados con mallas suaves de más polígonos. Se pueden **minar con clic izquierdo** para obtener Madera/Hojas y **plantar** con la herramienta Arbol y clic derecho.
 - **Más polígonos y detalle**: el terreno subdivide aproximadamente un 66% de sus triángulos para suavizar siluetas e iluminación; los árboles usan más segmentos.
 - **Atlas de materiales procedural**: se genera al arrancar un atlas 4×4 (512×512) con tierra, hierba, piedra, arena, nieve, arcilla, corteza, hojas, cristal, obsidiana y tablones. El shader lo muestrea en **triplanar** (proyección X/Y/Z) para que no haya costuras ni UVs estiradas.
@@ -75,6 +79,10 @@ La build **0.7.0-mundo** añade contenido de mundo: **biomas** (llanura, bosque,
 ![Árboles de malla](docs/arboles.png)
 
 ![Agua y lava con física](docs/fluidos.png)
+
+![Lava vertida en el agua natural: se solidifica en piedra](docs/agua-lava.png)
+
+![Contacto local agua-lava: piedra y vapor, sin artefactos](docs/agua-lava-tierra.png)
 
 ![Rueda de herramientas](docs/rueda.png)
 
@@ -206,7 +214,9 @@ voxel-realms/
 - El **agua de cubeta** usa una simulación local de altura en una rejilla de 96×96 celdas de 0.25 m. Cada celda guarda profundidad y altura del terreno; el agua se transfiere a los vecinos más bajos, conserva el volumen, se asienta con una profundidad mínima y vuelve a fluir si se excava debajo (se invalidan las alturas). Se malla como una lámina con desvanecimiento alfa en el borde.
 - La **lava de cubeta** reutiliza la simulación de fluidos con parámetros de viscosidad: menos iteraciones, menor caudal, mayor profundidad mínima y borde más opaco. Se dibuja con su material procedural incandescente.
 - Los **árboles** son una malla independiente por árbol (cilindros para tronco y ramas, elipsoides para el follaje), con culling por distancia. Al no formar parte del campo de densidad, no se ven como bolas voxelizadas.
-- Al tocarse, las celdas de agua y lava se convierten en esferas de densidad de piedra/obsidiana, se elimina el fluido local y se marcan los chunks para remallar. La eleccion depende de la profundidad de la lava y de la posicion del contacto.
+- **Contacto agua-lava**: `resolve_fluid_contacts` detecta pares locales y también lava que ha entrado en una **columna natural mojada** (mar/río). `lava_solidify` crea una esfera de densidad de piedra (u obsidiana si la lava es profunda), registra la edición, retira los fluidos y partículas locales, reconstruye sus mallas y seca las columnas de agua que la piedra atraviesa. Se emite vapor.
+- **Vertido de cubetas en agua natural**: `fluid_surface` coloca el vertido en la **superficie del agua** (no en el fondo). La lava se solidifica al instante; el agua se fusiona con el mar/río. `FluidSim::merge_natural` elimina agua local que queda a/bajo el nivel del mar en una columna mojada, evitando láminas duplicadas.
+- **Lava que fluye desde la orilla**: el chequeo natural usa el **fondo** de la celda, no solo la superficie; si la lava está sobre un cauce por debajo del mar, solidifica aunque su parte superior quede por encima del agua.
 - Los arboles se pueden talar con un raycast contra tronco/copa y volver a plantar con la herramienta Arbol; cada arbol conserva su propia malla.
 - El mallado del terreno subdivide 2 de cada 3 triángulos por su arista más larga, interpolando posición, normal y color. Eso añade ~66% de polígonos sin cambiar la forma.
 - Madera y Hojas tienen `can_brush = false`: el pincel esférico no las coloca; se usan en piezas rectas o en árboles.
@@ -229,7 +239,7 @@ voxel-realms/
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.7.0-mundo`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.7.1-agua`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -272,6 +282,9 @@ actual antes de abrirlo.
 - **Mundo 0.7**: biomas, río/canal, pico nevado, ruinas, rocas y vetas revisados en `docs/mundo-dia.png` y `docs/ruinas.png`. Estadística del mundo por defecto: **66,6% tierra**, alturas `24,5..49,8`, mar `30`.
 - **Partida natural 0.7**: se guardó una partida en el mundo natural, se continuó y se comprobó que los bloques, el jugador y la nueva generación (ríos/nieve) conviven; captura `docs/continuar.png`. Los árboles se emparejan por posición+semilla y el agua solo se sobrescribe en columnas editadas.
 - `AETHERIA_RUINS=1` imprime las posiciones de ruinas y rocas durante la generación; útil para inspeccionarlas con `AETHERIA_CAM`.
+- **Agua 0.7.1**: `AETHERIA_LAVATEST=1` vierte lava en una columna marina y comprueba que aparece una plataforma de piedra, no lava flotante; captura `docs/agua-lava.png`.
+- **Contacto local**: `AETHERIA_MIXTEST=1` vierte agua y lava en el mismo punto; la captura `docs/agua-lava-tierra.png` muestra piedra y vapor sin el brillo cian del obsidiano superficial. Se verificó también con `AETHERIA_NOWATER=1` para descartar que las líneas fueran agua.
+- La lava que fluye desde la orilla, el agua de cubeta vertida en el mar y el terreno construido dentro del agua se probaron con los helpers anteriores; el agua local se fusiona y las columnas secas se actualizan.
 - El raycast de construcción se prueba con un rayo vertical al piso (normal +Y) y otro horizontal al lateral de un bloque (normal +X).
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
 - Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.

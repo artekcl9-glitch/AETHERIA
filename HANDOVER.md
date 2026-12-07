@@ -13,7 +13,7 @@ razonable.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.7.0-mundo**.
+- Última build visible en pantalla: **BUILD 0.7.1-agua**.
 - `cargo test --release`: 15 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
@@ -27,7 +27,10 @@ razonable.
 - Chunks con mallado incremental y descarga por distancia.
 - Cámara 1ª/3ª persona, avatar, colisiones, vuelo, sprint, natación.
 - Edición esférica de materia y fluidos (agua y lava) con simulación de altura.
-- Agua + lava → piedra/obsidiana; cascadas y salpicaduras.
+- Agua + lava → piedra/obsidiana; cascadas, salpicaduras y vapor.
+- Lava vertida en mar/ríos se solidifica al instante; el agua de cubeta se
+  fusiona con el agua natural; el contacto local limpia fluidos/partículas y
+  seca las columnas que la piedra atraviesa.
 - Árboles de malla talables y plantables.
 - Construcción: Pincel, **Bloque de 1 m**, **Losa de media altura**,
   **Escalera de 4 peldaños**, **Tejado en cuña**, Pared y Piso.
@@ -171,6 +174,12 @@ Ya implementado:
 - **Partidas compatibles**: árboles emparejados por posición+semilla y agua
   sobrescrita solo en columnas editadas; los cambios de generación no rompen
   las piezas/ediciones guardadas.
+- **Fluidos 0.7.1**: `fluid_surface` vierte en la superficie del agua natural;
+  la lava en mar/río solidifica al instante (`lava_solidify`); el agua de cubeta
+  se fusiona (`merge_natural`); el contacto local retira fluidos/partículas,
+  emite vapor y seca las columnas que la piedra atraviesa. Piedra en contactos
+  someros, obsidiana solo si la lava es profunda (evita el brillo cian del
+  obsidiano en la superficie).
 
 Lo que aún falta:
 
@@ -301,6 +310,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_STACK=1` coloca un piso y apila dos bloques encima usando el raycast de construcción.
 - `AETHERIA_SAVE=ruta` cambia el archivo de partida; `AETHERIA_CONTINUE=1` carga al arrancar; `AETHERIA_SAVETEST=1` coloca marcador, edita, guarda y sale; `AETHERIA_STARTMENU_SHOT=ruta.png` captura el menú de inicio.
 - `AETHERIA_RUINS=1` imprime posiciones de ruinas/rocas; `AETHERIA_STATS=1` imprime tierra/alturas/spawn.
+- `AETHERIA_LAVATEST=1` vierte lava en agua natural; `AETHERIA_MIXTEST=1` junta agua y lava; `AETHERIA_NOWATER=1` oculta el agua para aislar artefactos.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

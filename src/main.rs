@@ -33,7 +33,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.7.0-mundo";
+const GAME_BUILD: &str = "0.7.1-agua";
 
 fn window_conf() -> Conf {
     Conf {
@@ -1036,6 +1036,35 @@ impl FluidSim {
         } else {
             None
         }
+    }
+
+    /// Local water that sits at/below the sea level in a naturally wet column
+    /// is already part of the sea. Removing it avoids two overlapping water
+    /// sheets and odd edges where a bucket meets the ocean/river.
+    fn merge_natural(&mut self, world: &World, sea: f32) -> bool {
+        let mut changed = false;
+        for i in 0..SIM_N * SIM_N {
+            if self.depth[i] <= 0.004 {
+                continue;
+            }
+            let x = i % SIM_N;
+            let z = i / SIM_N;
+            let wx = self.ox + (x as f32 + 0.5) * SIM_CELL;
+            let wz = self.oz + (z as f32 + 0.5) * SIM_CELL;
+            if !world.is_wet_column(wx, wz) {
+                continue;
+            }
+            self.ensure_floor(world, i);
+            if self.floor[i] + self.depth[i] <= sea + 0.08 {
+                self.depth[i] = 0.0;
+                self.active[i] = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty = true;
+        }
+        changed
     }
 
     fn remove_at(&mut self, pos: Vec3, radius: f32) {
@@ -3347,7 +3376,13 @@ impl Game {
     fn fluid_surface(&self, hit: &world::RayHit) -> (Vec3, f32, f32) {
         let x = (hit.point.x * 2.0).round() * 0.5;
         let z = (hit.point.z * 2.0).round() * 0.5;
-        let ground = if hit.normal.y > 0.5 {
+        let sea = self.world.params.sea_level;
+        // If the player pours a bucket into natural water, the ray hits the
+        // river/sea bed. Pour at the water surface instead of the bed.
+        let wet = self.world.is_wet_column(x, z);
+        let ground = if wet && hit.point.y < sea {
+            sea
+        } else if hit.normal.y > 0.5 {
             hit.point.y
         } else {
             self.world.surface_height(x, z)
@@ -3355,8 +3390,101 @@ impl Game {
         (vec3(x, ground, z), ground + 0.28, 2.1)
     }
 
+    /// Dry natural-water columns where new stone now rises above sea level.
+    /// Returns true when the water mask/render changed.
+    fn dry_water_columns(&mut self, center: Vec3, radius: f32) -> bool {
+        let sea = self.world.params.sea_level;
+        let x0 = ((center.x - radius).floor() as i32).max(0);
+        let x1 = ((center.x + radius).ceil() as i32).min(WORLD_X as i32 - 1);
+        let z0 = ((center.z - radius).floor() as i32).max(0);
+        let z1 = ((center.z + radius).ceil() as i32).min(WORLD_Z as i32 - 1);
+        let mut changed = false;
+        for z in z0..=z1 {
+            for x in x0..=x1 {
+                let idx = x as usize * WORLD_Z + z as usize;
+                let solid_above = self
+                    .world
+                    .density_at(vec3(x as f32 + 0.5, sea + 0.12, z as f32 + 0.5))
+                    > 0.0;
+                if !solid_above {
+                    continue;
+                }
+                let was_wet = self.world.water_mask[idx];
+                let was_edited = self.world.edited_mask[idx];
+                self.world.water_mask[idx] = false;
+                self.world.edited_mask[idx] = true;
+                if was_wet || !was_edited {
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
+    /// Turn a patch of lava/water contact into stone or obsidian, remove the
+    /// local fluids there and dry the natural-water columns the stone breaks
+    /// through. Returns true if the natural water mask changed.
+    fn lava_solidify(&mut self, pos: Vec3, radius: f32, deep: bool) -> bool {
+        let substance = if deep {
+            Substance::Obsidian
+        } else {
+            Substance::Stone
+        };
+        let (min, max) = self.world.edit_sphere(pos, radius, true, substance);
+        self.edit_log.push(SavedEdit {
+            center: pos,
+            radius,
+            add: true,
+            substance: substance.id(),
+        });
+        self.mark_dirty(min, max);
+        // Remove nearby cyan water droplets and replace them with steam so the
+        // contact does not look like glowing water lines on the stone.
+        self.particles
+            .retain(|p| p.pos.distance_squared(pos) > 8.0);
+        self.spawn_steam(vec3(pos.x, pos.y + 0.25, pos.z), 14);
+        let water_changed = self.dry_water_columns(pos, radius + 0.25);
+
+        let texture = self.texture.clone();
+        for sim in &mut self.fluid_sims {
+            sim.remove_at(pos, radius + 2.0);
+            sim.rebuild_mesh(&texture);
+            sim.dirty = false;
+        }
+        water_changed
+    }
+
     fn place_fluid(&mut self, hit: &world::RayHit, kind: FluidKind) {
         let (center, _, _) = self.fluid_surface(hit);
+        let sea = self.world.params.sea_level;
+        let wet = self.world.is_wet_column(center.x, center.z);
+
+        // Lava poured into the sea/river solidifies on contact instead of
+        // creating a local sim below the water surface.
+        if kind == FluidKind::Lava && wet && center.y <= sea + 0.08 {
+            let changed =
+                self.lava_solidify(vec3(center.x, sea - 0.05, center.z), 0.80, false);
+            if changed {
+                self.world.rebuild_water_render();
+                self.rebuild_water();
+            }
+            self.notify("La lava se solidifica al tocar el agua");
+            self.place_cooldown = 0.35;
+            return;
+        }
+        // A water bucket in the sea/river just merges with the natural water.
+        if kind == FluidKind::Water && wet && center.y <= sea + 0.08 {
+            self.spawn_splash(
+                vec3(center.x, sea + 0.08, center.z),
+                18,
+                2.0,
+                false,
+            );
+            self.notify("El agua se une al mar/rio");
+            self.place_cooldown = 0.25;
+            return;
+        }
+
         if let Some(sim) = self
             .fluid_sims
             .iter_mut()
@@ -3383,8 +3511,16 @@ impl Game {
     }
 
     fn update_fluid_sims(&mut self, dt: f32) {
+        let sea = self.world.params.sea_level;
+        let texture = self.texture.clone();
         for sim in &mut self.fluid_sims {
-            sim.step(&self.world, &self.texture, dt);
+            sim.step(&self.world, &texture, dt);
+            if sim.kind == FluidKind::Water
+                && sim.merge_natural(&self.world, sea)
+            {
+                sim.rebuild_mesh(&texture);
+                sim.dirty = false;
+            }
         }
     }
 
@@ -3426,7 +3562,7 @@ impl Game {
                         } else {
                             self.world.surface_height(cwx, cwz) + 0.35
                         };
-                        contacts.push((vec3(cwx, y, cwz), ld > 0.28));
+                        contacts.push((vec3(cwx, y, cwz), ld > 1.2));
                         if contacts.len() >= 32 {
                             break 'pairs;
                         }
@@ -3434,26 +3570,56 @@ impl Game {
                 }
             }
         }
+        // Lava that has flowed into natural sea/river water solidifies even
+        // when there is no local water sim to pair it with. This is the case
+        // for a lava bucket poured directly into the ocean.
+        let sea = self.world.params.sea_level;
+        for li in 0..n {
+            if self.fluid_sims[li].kind != FluidKind::Lava {
+                continue;
+            }
+            let lava = &self.fluid_sims[li];
+            for z in 0..SIM_N {
+                for x in 0..SIM_N {
+                    let i = z * SIM_N + x;
+                    let ld = lava.depth[i];
+                    if ld <= 0.05 {
+                        continue;
+                    }
+                    let wx = lava.ox + (x as f32 + 0.5) * SIM_CELL;
+                    let wz = lava.oz + (z as f32 + 0.5) * SIM_CELL;
+                    if !self.world.is_wet_column(wx, wz) {
+                        continue;
+                    }
+                    let floor = if lava.floor[i].is_nan() {
+                        self.world.surface_height(wx, wz)
+                    } else {
+                        lava.floor[i]
+                    };
+                    // If the lava column sits on a bed below sea level it is
+                    // touching the natural water, even if its top is above
+                    // the surface (thick lava on a shallow river bed).
+                    if floor >= sea {
+                        continue;
+                    }
+                    contacts.push((vec3(wx, sea - 0.02, wz), ld > 1.2));
+                    if contacts.len() >= 32 {
+                        break;
+                    }
+                }
+            }
+        }
+
         if contacts.is_empty() {
             return;
         }
-        for (idx, (pos, deep)) in contacts.into_iter().enumerate() {
-            let substance = if deep || idx % 3 == 0 {
-                Substance::Obsidian
-            } else {
-                Substance::Stone
-            };
-            let (min, max) = self.world.edit_sphere(pos, 0.55, true, substance);
-            self.edit_log.push(SavedEdit {
-                center: pos,
-                radius: 0.55,
-                add: true,
-                substance: substance.id(),
-            });
-            self.mark_dirty(min, max);
-            for sim in &mut self.fluid_sims {
-                sim.remove_at(pos, 0.85);
-            }
+        let mut water_changed = false;
+        for (pos, deep) in contacts {
+            water_changed |= self.lava_solidify(pos, 0.55, deep);
+        }
+        if water_changed {
+            self.world.rebuild_water_render();
+            self.rebuild_water();
         }
     }
 
@@ -3637,6 +3803,33 @@ impl Game {
                 color: Color::new(0.60, 0.84, 0.94, 0.85),
                 floor: at.y - 0.15,
                 splash,
+            });
+        }
+    }
+
+    fn spawn_steam(&mut self, at: Vec3, count: usize) {
+        if self.particles.len() > 1300 {
+            return;
+        }
+        for _ in 0..count {
+            let a = macroquad::rand::gen_range(0.0f32, std::f32::consts::TAU);
+            let r = macroquad::rand::gen_range(0.1f32, 1.0);
+            let pos = at + vec3(a.cos() * r * 0.5, 0.08, a.sin() * r * 0.5);
+            let vel = vec3(
+                a.cos() * r * 0.45,
+                1.4 + macroquad::rand::gen_range(0.0f32, 1.4),
+                a.sin() * r * 0.45,
+            );
+            let life = macroquad::rand::gen_range(0.6f32, 1.4);
+            self.particles.push(Particle {
+                pos,
+                vel,
+                life,
+                max_life: life,
+                size: macroquad::rand::gen_range(0.07f32, 0.16),
+                color: Color::new(0.82, 0.86, 0.86, 0.55),
+                floor: at.y - 0.05,
+                splash: false,
             });
         }
     }
@@ -4060,6 +4253,37 @@ impl Game {
             }
             self.notify("Inundacion de prueba");
         }
+        // Validation helper: pour lava into natural sea/river water.
+        if std::env::var("AETHERIA_LAVATEST").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let sea = self.world.params.sea_level;
+            let mut found = None;
+            'find: for r in 2..40 {
+                for i in 0..72 {
+                    let a = i as f32 / 72.0 * std::f32::consts::TAU;
+                    let x = p.x + a.cos() * r as f32;
+                    let z = p.z + a.sin() * r as f32;
+                    if self.world.is_wet_column(x, z) {
+                        found = Some((x, z));
+                        break 'find;
+                    }
+                }
+            }
+            if let Some((x, z)) = found {
+                self.player.pos = vec3(x, sea + 3.0, z + 5.0);
+                self.player.yaw = 0.0;
+                self.player.pitch = -0.55;
+                self.player.flying = true;
+                let hit = world::RayHit {
+                    point: vec3(x, sea, z),
+                    normal: vec3(0.0, 1.0, 0.0),
+                    substance: Substance::Sand,
+                    distance: 0.0,
+                };
+                self.place_fluid(&hit, FluidKind::Lava);
+                self.notify("Lava vertida en el agua natural");
+            }
+        }
         // Validation helper: plant a tree in front and check the pick ray.
         if std::env::var("AETHERIA_TREETEST").is_ok() && self.frame == 8 {
             let p = self.player.pos;
@@ -4110,6 +4334,23 @@ impl Game {
                 FluidKind::Lava,
             );
             self.notify("Piscinas de prueba");
+        }
+        // Validation helper: water and lava in the same spot (contact + visuals).
+        if std::env::var("AETHERIA_MIXTEST").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let base = p + f * 6.0;
+            let ground = self.world.surface_height(base.x, base.z);
+            let hit = world::RayHit {
+                point: vec3(base.x, ground, base.z),
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            self.place_fluid(&hit, FluidKind::Water);
+            self.place_fluid(&hit, FluidKind::Lava);
+            self.notify("Agua + lava de prueba");
         }
         // Validation helper: pour water into the sea in front of the camera.
         if std::env::var("AETHERIA_FX").is_ok() && self.frame == 8 {
@@ -4534,6 +4775,10 @@ impl Game {
                                 );
                             }
                             if self.world.mark_edited(min, max) {
+                                self.rebuild_water();
+                            }
+                            if self.dry_water_columns(center, radius) {
+                                self.world.rebuild_water_render();
                                 self.rebuild_water();
                             }
                             self.mark_dirty(min, max);
@@ -6584,6 +6829,8 @@ async fn main() {
         "AETHERIA_TREETEST",
         "AETHERIA_FLOOD",
         "AETHERIA_FLUIDS",
+        "AETHERIA_LAVATEST",
+        "AETHERIA_MIXTEST",
         "AETHERIA_SHAFT",
         "AETHERIA_THIRD",
         "AETHERIA_MENU",

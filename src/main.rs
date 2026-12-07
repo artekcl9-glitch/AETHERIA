@@ -31,7 +31,7 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.5.0-construccion";
+const GAME_BUILD: &str = "0.5.1-construccion";
 
 fn window_conf() -> Conf {
     Conf {
@@ -1376,6 +1376,26 @@ enum EditAction {
     Removed(Structure),
 }
 
+#[derive(Clone, Copy)]
+struct StructureHit {
+    index: usize,
+    point: Vec3,
+    normal: Vec3,
+    distance: f32,
+    substance: Substance,
+}
+
+impl StructureHit {
+    fn as_ray_hit(self) -> world::RayHit {
+        world::RayHit {
+            point: self.point,
+            normal: self.normal,
+            substance: self.substance,
+            distance: self.distance,
+        }
+    }
+}
+
 #[inline]
 fn rotate_y(p: Vec3, yaw: f32) -> Vec3 {
     let (s, c) = yaw.sin_cos();
@@ -2190,6 +2210,62 @@ fn ray_aabb(eye: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
     }
 }
 
+
+fn ray_build_box(
+    eye: Vec3,
+    dir: Vec3,
+    b: &world::BuildBox,
+) -> Option<(f32, Vec3, Vec3)> {
+    let t = ray_aabb(eye, dir, b.center - b.half, b.center + b.half)?;
+    if t <= 0.001 {
+        return None;
+    }
+    let point = eye + dir * t;
+    let local = vec3(
+        (point.x - b.center.x) / b.half.x.max(1e-4),
+        (point.y - b.center.y) / b.half.y.max(1e-4),
+        (point.z - b.center.z) / b.half.z.max(1e-4),
+    );
+    let ax = local.x.abs();
+    let ay = local.y.abs();
+    let az = local.z.abs();
+    let normal = if ax >= ay && ax >= az {
+        vec3(local.x.signum(), 0.0, 0.0)
+    } else if ay >= az {
+        vec3(0.0, local.y.signum(), 0.0)
+    } else {
+        vec3(0.0, 0.0, local.z.signum())
+    };
+    Some((t, point, normal))
+}
+
+/// Raycast against the colliders of every built piece. This is what makes it
+/// possible to place a block on top of a floor/wall or another block: the
+/// terrain raycast alone only sees the natural density field.
+fn raycast_built_structures(
+    structures: &[Structure],
+    eye: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+) -> Option<StructureHit> {
+    let mut best: Option<StructureHit> = None;
+    for (i, s) in structures.iter().enumerate() {
+        for b in colliders_for(s) {
+            if let Some((t, point, normal)) = ray_build_box(eye, dir, &b) {
+                if t <= max_dist && best.map_or(true, |h| t < h.distance) {
+                    best = Some(StructureHit {
+                        index: i,
+                        point,
+                        normal,
+                        distance: t,
+                        substance: s.substance,
+                    });
+                }
+            }
+        }
+    }
+    best
+}
 fn ray_sphere(eye: Vec3, dir: Vec3, center: Vec3, radius: f32) -> Option<f32> {
     let oc = eye - center;
     let b = oc.dot(dir);
@@ -2264,6 +2340,7 @@ struct Game {
     inventory_open: bool,
     ignore_look: bool,
     hit: Option<world::RayHit>,
+    structure_hit: Option<StructureHit>,
     action_cooldown: f32,
     place_cooldown: f32,
     elapsed: f32,
@@ -2378,6 +2455,7 @@ impl Game {
             inventory_open: false,
             ignore_look: true,
             hit: None,
+            structure_hit: None,
             action_cooldown: 0.0,
             place_cooldown: 0.0,
             elapsed: 0.0,
@@ -2421,6 +2499,7 @@ impl Game {
         self.menu_open = open;
         self.ignore_look = true;
         self.hit = None;
+        self.structure_hit = None;
         let free_mouse = open || self.inventory_open;
         show_mouse(free_mouse);
         set_cursor_grab(!free_mouse);
@@ -2433,6 +2512,7 @@ impl Game {
         self.inventory_open = open;
         self.ignore_look = true;
         self.hit = None;
+        self.structure_hit = None;
         let free_mouse = open || self.menu_open;
         show_mouse(free_mouse);
         set_cursor_grab(!free_mouse);
@@ -2446,6 +2526,7 @@ impl Game {
         self.wheel_open = open;
         self.ignore_look = true;
         self.hit = None;
+        self.structure_hit = None;
         let free_mouse = open || self.menu_open || self.inventory_open;
         show_mouse(free_mouse);
         set_cursor_grab(!free_mouse);
@@ -2764,6 +2845,19 @@ impl Game {
         self.water_mesh = mesher::build_water_mesh(&self.world, &self.texture);
     }
 
+    /// Closest target for construction: built pieces take priority over the
+    /// terrain when they are in front of it.
+    fn placement_hit(&self) -> Option<world::RayHit> {
+        match (self.hit, self.structure_hit) {
+            (Some(terrain), Some(built)) if built.distance + 0.02 < terrain.distance => {
+                Some(built.as_ray_hit())
+            }
+            (Some(terrain), _) => Some(terrain),
+            (None, Some(built)) => Some(built.as_ray_hit()),
+            (None, None) => None,
+        }
+    }
+
     /// World transform for the piece currently selected in the build tool.
     fn piece_placement(
         &self,
@@ -2772,51 +2866,43 @@ impl Game {
         let yaw = self.piece_rotation as f32 * std::f32::consts::FRAC_PI_2;
         let cx = (hit.point.x * 2.0).round() * 0.5;
         let cz = (hit.point.z * 2.0).round() * 0.5;
+        let snap_xz = |v: f32| (v * 2.0).round() * 0.5;
+        let grid_y = |v: f32, step: f32| (v / step).round() * step;
+        let top_center = |half_y: f32, y_step: f32| {
+            let p = hit.point + hit.normal * half_y;
+            let y = if hit.normal.y.abs() > 0.5 {
+                p.y
+            } else {
+                grid_y(p.y, y_step)
+            };
+            vec3(snap_xz(p.x), y, snap_xz(p.z))
+        };
         match self.build_tool {
             BuildTool::Sphere | BuildTool::Water | BuildTool::Lava | BuildTool::Tree => None,
-            BuildTool::Block => {
-                // Step out of the hit surface first, then snap to the half
-                // metre grid. Stacking two blocks always lands flush.
-                let p = hit.point + hit.normal * 0.5;
-                let snap = |v: f32| (v * 2.0).round() * 0.5;
-                Some((
-                    vec3(snap(p.x), snap(p.y), snap(p.z)),
-                    vec3(0.5, 0.5, 0.5),
-                    0.0,
-                    PieceShape::Box,
-                ))
-            }
-            BuildTool::Slab => {
-                let p = hit.point + hit.normal * 0.25;
-                let snap_xz = |v: f32| (v * 2.0).round() * 0.5;
-                let snap_y = |v: f32| (v * 4.0).round() * 0.25;
-                Some((
-                    vec3(snap_xz(p.x), snap_y(p.y), snap_xz(p.z)),
-                    vec3(0.5, 0.25, 0.5),
-                    0.0,
-                    PieceShape::Box,
-                ))
-            }
-            BuildTool::Stairs => {
-                let p = hit.point + hit.normal * 0.5;
-                let snap = |v: f32| (v * 2.0).round() * 0.5;
-                Some((
-                    vec3(snap(p.x), snap(p.y), snap(p.z)),
-                    vec3(0.5, 0.5, 0.5),
-                    yaw,
-                    PieceShape::Stairs,
-                ))
-            }
-            BuildTool::Roof => {
-                let p = hit.point + hit.normal * 0.5;
-                let snap = |v: f32| (v * 2.0).round() * 0.5;
-                Some((
-                    vec3(snap(p.x), snap(p.y), snap(p.z)),
-                    vec3(0.5, 0.5, 0.5),
-                    yaw,
-                    PieceShape::Wedge,
-                ))
-            }
+            BuildTool::Block => Some((
+                top_center(0.5, 0.5),
+                vec3(0.5, 0.5, 0.5),
+                0.0,
+                PieceShape::Box,
+            )),
+            BuildTool::Slab => Some((
+                top_center(0.25, 0.25),
+                vec3(0.5, 0.25, 0.5),
+                0.0,
+                PieceShape::Box,
+            )),
+            BuildTool::Stairs => Some((
+                top_center(0.5, 0.5),
+                vec3(0.5, 0.5, 0.5),
+                yaw,
+                PieceShape::Stairs,
+            )),
+            BuildTool::Roof => Some((
+                top_center(0.5, 0.5),
+                vec3(0.5, 0.5, 0.5),
+                yaw,
+                PieceShape::Wedge,
+            )),
             BuildTool::Wall => {
                 let half = vec3(2.0, 1.5, 0.075);
                 Some((
@@ -3108,6 +3194,7 @@ impl Game {
                 self.history.remove(0);
             }
             self.rebuild_structures();
+            self.structure_hit = None;
             inventory.consume_selected();
             let msg = if self.build_tool == BuildTool::Block {
                 format!("Bloque de {}", stack.substance.name())
@@ -3154,26 +3241,6 @@ impl Game {
                 (None, None) => None,
             };
             if let Some(t) = t {
-                if t <= max_dist && best.map_or(true, |(_, bt)| t < bt) {
-                    best = Some((i, t));
-                }
-            }
-        }
-        best
-    }
-
-    fn pick_structure(&self, eye: Vec3, dir: Vec3, max_dist: f32) -> Option<(usize, f32)> {
-        let mut best: Option<(usize, f32)> = None;
-        for (i, s) in self.structures.iter().enumerate() {
-            // Conservative AABB. Rotations are multiples of 90°, so swapping
-            // X/Z is enough.
-            let quarter = (s.yaw / std::f32::consts::FRAC_PI_2).round() as i32;
-            let half = if quarter.rem_euclid(2) == 1 {
-                vec3(s.half.z, s.half.y, s.half.x)
-            } else {
-                s.half
-            };
-            if let Some(t) = ray_aabb(eye, dir, s.center - half, s.center + half) {
                 if t <= max_dist && best.map_or(true, |(_, bt)| t < bt) {
                     best = Some((i, t));
                 }
@@ -3324,7 +3391,13 @@ impl Game {
         if self.build_tool == BuildTool::Sphere {
             return;
         }
-        let Some(hit) = self.hit else {
+        let target = if self.build_tool.is_fluid() || self.build_tool == BuildTool::Tree
+        {
+            self.hit
+        } else {
+            self.placement_hit()
+        };
+        let Some(hit) = target else {
             return;
         };
         if self.build_tool.is_fluid() {
@@ -3737,6 +3810,41 @@ impl Game {
             self.piece_rotation = 0;
             self.notify("Formas de prueba colocadas");
         }
+        // Validation helper: place blocks on top of a built floor.
+        if std::env::var("AETHERIA_STACK").is_ok() && self.frame == 8 {
+            let p = self.player.pos;
+            let yaw = self.player.yaw;
+            let f = vec3(yaw.sin(), 0.0, -yaw.cos());
+            let base = p + f * 7.0;
+            let ground = self.world.surface_height(base.x, base.z).round();
+            let mk = |point: Vec3| world::RayHit {
+                point,
+                normal: vec3(0.0, 1.0, 0.0),
+                substance: Substance::Grass,
+                distance: 0.0,
+            };
+            inventory.select(2);
+            self.build_tool = BuildTool::Floor;
+            self.piece_rotation = 0;
+            self.place_piece(&mk(vec3(base.x, ground, base.z)), inventory);
+            let mut surface = ground + 0.14;
+            for _ in 0..2 {
+                let eye = vec3(base.x, ground + 4.0, base.z);
+                let target = vec3(base.x, surface, base.z);
+                let dir = (target - eye).normalize_or_zero();
+                let Some(sh) =
+                    raycast_built_structures(&self.structures, eye, dir, 12.0)
+                else {
+                    break;
+                };
+                inventory.select(6);
+                self.build_tool = BuildTool::Block;
+                self.place_piece(&sh.as_ray_hit(), inventory);
+                surface += 1.0;
+            }
+            self.build_tool = BuildTool::Block;
+            self.notify("Bloques apilados sobre el piso");
+        }
         // Validation helper: build a small wooden house out of 1 m blocks.
         if std::env::var("AETHERIA_HOUSE").is_ok() && self.frame == 8 {
             // Fixed relative to the world spawn so the camera can be moved
@@ -3980,6 +4088,7 @@ impl Game {
 
         if self.menu_open || self.inventory_open || self.wheel_open {
             self.hit = None;
+            self.structure_hit = None;
         } else {
             self.update_play(dt, settings, inventory, texture);
         }
@@ -4097,6 +4206,7 @@ impl Game {
                 Some(EditAction::Placed) => {
                     if self.structures.pop().is_some() {
                         self.rebuild_structures();
+                        self.structure_hit = None;
                         self.notify("Deshacer: pieza retirada");
                         self.action_cooldown = 0.12;
                     }
@@ -4104,6 +4214,7 @@ impl Game {
                 Some(EditAction::Removed(structure)) => {
                     self.structures.push(structure);
                     self.rebuild_structures();
+                    self.structure_hit = None;
                     self.notify("Deshacer: pieza restaurada");
                     self.action_cooldown = 0.12;
                 }
@@ -4178,23 +4289,26 @@ impl Game {
         let (aim_eye, aim_dir) = self.camera_pose();
         let reach = if self.third_person { 12.5 } else { 8.5 };
         self.hit = self.world.raycast(aim_eye, aim_dir, reach);
+        self.structure_hit =
+            raycast_built_structures(&self.structures, aim_eye, aim_dir, reach);
 
         let left = is_mouse_button_down(MouseButton::Left);
         if left && self.action_cooldown <= 0.0 {
             // Picking a built piece back up has priority over the terrain.
             let mut piece_removed = false;
-            if let Some((si, st)) = self.pick_structure(aim_eye, aim_dir, reach) {
+            if let Some(sh) = self.structure_hit {
                 let terrain_blocked = self
                     .hit
-                    .map(|h| h.distance + 0.2 < st)
+                    .map(|h| h.distance + 0.2 < sh.distance)
                     .unwrap_or(false);
                 if !terrain_blocked {
-                    let removed = self.structures.remove(si);
+                    let removed = self.structures.remove(sh.index);
                     self.history.push(EditAction::Removed(removed));
                     if self.history.len() > 96 {
                         self.history.remove(0);
                     }
                     self.rebuild_structures();
+                    self.structure_hit = None;
                     inventory.add(removed.substance, 1);
                     self.notify(format!("{} retirado", removed.substance.name()));
                     self.action_cooldown = 0.18;
@@ -4262,7 +4376,16 @@ impl Game {
 
         let right_click = is_mouse_button_down(MouseButton::Right);
         if right_click && self.place_cooldown <= 0.0 {
-            if let Some(hit) = self.hit {
+            let use_built = !matches!(
+                self.build_tool,
+                BuildTool::Sphere | BuildTool::Water | BuildTool::Lava | BuildTool::Tree
+            );
+            let target = if use_built {
+                self.placement_hit()
+            } else {
+                self.hit
+            };
+            if let Some(hit) = target {
                 match self.build_tool {
                     BuildTool::Sphere => {
                         let stack = inventory.selected_stack();
@@ -6259,6 +6382,46 @@ mod construction_tests {
         let rot_dx = rotated[3].center.x - rotated[0].center.x;
         assert!(flat_dz.abs() > 0.5);
         assert!(rot_dx.abs() > 0.5);
+    }
+
+    #[test]
+    fn build_raycast_hits_the_top_of_a_floor() {
+        let floor = Structure {
+            center: vec3(10.0, 5.0, 20.0),
+            half: vec3(2.0, 0.06, 1.5),
+            yaw: 0.0,
+            substance: Substance::Stone,
+            shape: PieceShape::Box,
+        };
+        let hit = raycast_built_structures(
+            &[floor],
+            vec3(10.0, 8.0, 20.0),
+            vec3(0.0, -1.0, 0.0),
+            10.0,
+        )
+        .expect("ray should hit the floor");
+        assert!((hit.point.y - 5.06).abs() < 0.02, "y={}", hit.point.y);
+        assert!(hit.normal.y > 0.9, "normal={:?}", hit.normal);
+    }
+
+    #[test]
+    fn build_raycast_hits_the_side_of_a_block() {
+        let block = Structure {
+            center: vec3(10.0, 5.5, 20.0),
+            half: vec3(0.5, 0.5, 0.5),
+            yaw: 0.0,
+            substance: Substance::Wood,
+            shape: PieceShape::Box,
+        };
+        let hit = raycast_built_structures(
+            &[block],
+            vec3(14.0, 5.5, 20.0),
+            vec3(-1.0, 0.0, 0.0),
+            10.0,
+        )
+        .expect("ray should hit the block");
+        assert!(hit.normal.x > 0.9, "normal={:?}", hit.normal);
+        assert!((hit.point.x - 10.5).abs() < 0.02, "x={}", hit.point.x);
     }
 }
 

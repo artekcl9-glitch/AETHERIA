@@ -13,8 +13,8 @@ razonable.
 - Módulos nuevos del pipeline visual: `src/atlas.rs`, `src/grass.rs`,
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`.
-- Última build visible en pantalla: **BUILD 0.5.0-construccion**.
-- `cargo test --release`: 11 pruebas. Compila sin warnings.
+- Última build visible en pantalla: **BUILD 0.5.1-construccion**.
+- `cargo test --release`: 13 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona
 
@@ -30,6 +30,7 @@ razonable.
 - Piezas de caja con **bisel de ~2 cm** en aristas y esquinas.
 - Colisionadores derivados por pieza; cuñas y escaleras usan 4 AABB
   escalonados, así que se pueden subir.
+- Apuntar y colocar sobre piezas construidas (pisos, paredes, bloques): el raycast de construcción devuelve punto, normal e índice de la pieza.
 - Retirada con clic izquierdo, devolución de materia y **deshacer** con `Z`.
 - Inventario de 10 materias (infinitas), rueda de 8 herramientas, menú de
   ajustes con pestañas, HUD y pantalla de inventario.
@@ -93,6 +94,7 @@ Ya implementado:
 - **Colliders derivados**: `rebuild_colliders` reconstruye la lista desde
   `structures`; ya no hay índices paralelos frágiles.
 - **Deshacer**: pila LIFO de `Placed`/`Removed` con `Z`.
+- **Targeting de construcción**: `raycast_built_structures` recorre los colisionadores de cada pieza; `placement_hit` la elige si está delante del terreno. En caras superiores/inferiores la Y se toma exacta y solo X/Z se alinean a la rejilla, así se apila sin hundirse.
 
 Lo que aún falta:
 
@@ -229,6 +231,7 @@ AETHERIA_WHEEL=1 AETHERIA_INV=1 AETHERIA_MENU=1 AETHERIA_TIME=h
 - `AETHERIA_TREETEST=1` planta un árbol de prueba.
 - `AETHERIA_BUILD=1` coloca pared, piso y tejado de prueba.
 - `AETHERIA_SHAPE=1` coloca una fila de bloque, losa, escalera, cuña y una escalera transitable.
+- `AETHERIA_STACK=1` coloca un piso y apila dos bloques encima usando el raycast de construcción.
 - `AETHERIA_FLAT=1` fuerza el mundo plano para capturas de construcción.
 - `AETHERIA_NOSHADOW=1` desactiva las sombras desde el arranque.
 - `AETHERIA_SHADOWVIEW=1` dibuja el shadow map empaquetado en una esquina.

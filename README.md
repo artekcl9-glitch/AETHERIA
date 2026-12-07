@@ -6,7 +6,7 @@ Todo el aspecto visual está hecho con **shaders GLSL incluidos en el propio bin
 
 El terreno sigue siendo orgánico, pero para **construir casas** hay herramientas de bloque de 1 m, tejado inclinado y paredes/pisos rectos, con madera de tablones y uniones limpias.
 
-La build **0.5.0-construccion** añade geometría y construcción: piezas con **bordes biselados**, **losas** de media altura, **escaleras transitables**, rampas con **colisión escalonada**, colisionadores derivados de cada pieza y **deshacer** con `Z`. Todo ello sobre el pipeline visual de la 0.4: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica.
+La build **0.5.1-construccion** añade geometría y construcción: piezas con **bordes biselados**, **losas** de media altura, **escaleras transitables**, rampas con **colisión escalonada**, colisionadores derivados de cada pieza y **deshacer** con `Z`. Todo ello sobre el pipeline visual de la 0.4: **atlas de materiales procedural**, mapeado triplanar, **oclusión ambiental horneada**, **sombras direccionales con PCF**, hierba animada con viento, sombras de contacto y viñeta cinematográfica.
 
 ![Vista del mundo natural](docs/mundo-dia.png)
 
@@ -21,6 +21,7 @@ La build **0.5.0-construccion** añade geometría y construcción: piezas con **
 - **Edición libre**: excava y coloca materia con un pincel esférico de radio ajustable. Los cambios se hornean en el campo de densidad y se remallan por chunks.
 - **Construcción precisa**: **Bloque** (`B`) coloca cubos de 1 m alineados a una rejilla de medio metro; **Losa** (`L`) coloca una pieza de media altura para techos, escalones y aleros; **Escalera** (`K`) coloca una escalera de cuatro peldaños que se orienta con `R`; **Tejado** (`T`) coloca una cuña inclinada para tejados a dos aguas y rampas. **Pared** y **Piso** siguen disponibles para piezas grandes de 4 m. Clic izquierdo retira una pieza y devuelve su materia; `Z` deshace el último cambio.
 - **Bordes biselados**: cada pieza de caja tiene un chaflán de ~2 cm que separa visualmente los bloques y atrapa la luz. Ya no son cubos perfectos de plástico.
+- **Apunta a lo construido**: el rayo de colocación también comprueba las piezas, no solo el terreno. Puedes poner un bloque **encima de un piso, una pared o otro bloque**; el bloque se apoya en la cara exacta y se apila sin hundirse. Clic izquierdo retira la pieza apuntada.
 - **Colisión real de construcción**: las escaleras y las cuñas generan varios colisionadores AABB escalonados, así que el jugador puede **subir escaleras y rampas** con el step-up existente. Los colisionadores se derivan de las piezas (ya no hay listas paralelas frágiles).
 - **Piezas y fluidos como items separados**: en el inventario aparecen **Pincel**, **Bloque**, **Tejado**, **Pared**, **Piso**, **Arbol**, **Cubeta de agua** y **Cubeta de lava** en su propia sección. Usan la materia seleccionada, tienen vista previa y colisión.
 - **Cubeta de agua con física**: el agua cae al suelo, se escurre y se extiende por el terreno, se asienta y se drena hacia huecos o zonas más bajas. Si excavas debajo, la simulación recalcula el fondo y el agua vuelve a fluir.
@@ -51,6 +52,8 @@ La build **0.5.0-construccion** añade geometría y construcción: piezas con **
 ![Casa de madera construida con bloques biselados y tejado](docs/casa.png)
 
 ![Bloque biselado, losa, escalera, tejado y rampa](docs/formas.png)
+
+![Bloques apilados sobre un piso construido](docs/apilar.png)
 
 ![Piezas rectas: paredes y pisos](docs/piezas.png)
 
@@ -189,6 +192,7 @@ voxel-realms/
 - La **escalera** es un bloque de 1 m con cuatro peldaños de 0.25 m (`PieceShape::Stairs`). Su malla se genera con peldaños, contrahuellas y laterales; `R` la orienta.
 - La **cuña de tejado** (`PieceShape::Wedge`) es un prisma triangular. `R` la gira en pasos de 90° para tejados a dos aguas y rampas.
 - **Colisionadores derivados**: `colliders_for` convierte cajas en un AABB, y cuñas/escaleras en 4 cajas escalonadas. Así el jugador sube rampas y escaleras con el step-up existente. `rebuild_colliders` reconstruye la lista desde `structures`, sin índices paralelos.
+- **Raycast de construcción**: `raycast_built_structures` recorre los colisionadores de cada pieza y devuelve punto, normal, distancia e índice. `placement_hit` elige la pieza cuando está delante del terreno; por eso se puede apuntar a pisos, paredes y bloques. En caras superiores/inferiores la Y se toma de la superficie exacta; solo X/Z se alinean a la rejilla de 0.5 m.
 - **Deshacer** (`Z`): pila LIFO de acciones `Placed`/`Removed`; restaura o retira la última pieza y reconstruye malla, sombras y colisionadores.
 - El inventario tiene un flag `infinite` temporal; al desactivarlo vuelven a contar las unidades de cada material.
 - La generación del mundo corre en un hilo aparte y el mallado inicial se reparte en fotogramas para no congelar la ventana; el streaming posterior mantiene solo los chunks cercanos.
@@ -196,7 +200,7 @@ voxel-realms/
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.5.0-construccion`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.5.1-construccion`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash
@@ -224,9 +228,11 @@ actual antes de abrirlo.
 - Pincel bloqueado para Madera/Hojas comprobado en la lógica de colocación.
 - Mallado del terreno y árboles con el aumento de polígonos compilado y validado en capturas.
 - Sensibilidad por defecto: `0.1000`, con deslizador de `0.0100` a `0.3000`. El delta del ratón se usa en coordenadas normalizadas con una escala interna. El control va **natural por defecto**; marca **INVERTIR X/Y** si prefieres invertir ambos ejes.
-- `cargo test --release`: 11 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón, tres de agua y cuatro de construcción: colisionadores de escalera/cuña, rotación y subida real de una escalera).
+- `cargo test --release`: 13 pruebas (mundo plano, colisión de pared, apoyo sobre piso, dirección/inversión del ratón, tres de agua y seis de construcción: colisionadores de escalera/cuña, rotación, subida real de una escalera y raycast contra piso/lado de bloque).
 - **Construcción 0.5**: bisel de cajas comprobado en captura; losa de media altura, escalera de 4 peldaños, cuña de tejado y rampa revisadas; deshacer con `Z` y retirada con clic izquierdo.
 - La escalera se sube de verdad: el test `player_climbs_a_stair_block` simula 120 frames de avance y comprueba que el jugador gana altura sin teletransportarse.
+- **Apilar sobre piezas**: `AETHERIA_STACK=1` coloca un piso, lanza un rayo desde arriba contra su cara superior y apila dos bloques. La captura `docs/apilar.png` lo muestra; el bloque queda apoyado en la cara exacta, sin hundirse.
+- El raycast de construcción se prueba con un rayo vertical al piso (normal +Y) y otro horizontal al lateral de un bloque (normal +X).
 - Contacto agua-lava probado visualmente: genera piedra y obsidiana y retira los fluidos del punto de contacto.
 - Arboles: plantado y selección mediante raycast comprobados; se pueden talar y dan Madera/Hojas.
 - **Pipeline visual 0.4** comprobado en capturas: atlas procedural visible en hierba, arena, piedra y madera; sombras de árboles y casa sobre el terreno; hierba con viento; viñeta; y los tres interruptores de Gráficos funcionando.

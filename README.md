@@ -18,6 +18,8 @@ La build **0.7.2-agua** introdujo la cubeta **finita** (**8 cargas de agua** y *
 
 La build **0.7.4-agua** arregla la **física y el aspecto** del agua. Cada vertido reparte un volumen real (1,2 m³ de agua / 0,9 m³ de lava) con las unidades correctas; el agua **cae** con un chorro visible, salpica al impactar, **fluye hacia abajo**, llena huecos y **se adapta a la forma del terreno** en vez de quedarse como una lámina flotante. La recarga de la cubeta es **conservativa**: solo se recupera agua de tus propios charcos, extrayendo 1,2 m³ del charco (el nivel baja); el mar/río **no** recarga y la lava no se recarga.
 
+La build **0.9.0-pruebas** hace que las cubetas y el agua sean infinitas en modo de pruebas (`BUCKETS_INFINITE`), el agua se **pierde** al caer al vacío o salir del área simulada, el charco ya no forma mosaicos, hay **13 materiales** en la barra (nuevos: ladrillo, hielo y grava), y se mejoran sombras (PCF 4×4 y offset por normal) y árboles (más hojas). Las reglas completas están en `docs/REGLAS.md`.
+
 La build **0.8.0-visual** cierra el pipeline de render que quedaba pendiente en macroquad: **hojas y hierba con alpha cutout** en cards (las hojas ya no son elipsoides opacos), **mapas de normales** derivados del atlas y **mipmaps empaquetados** para reducir el aliasing a distancia, **bloom + FXAA + gradación de color** sobre una render target de escena y **refracción screen-space del agua** usando una copia opaca de la escena. El bloom se puede apagar desde **Ajustes → Gráficos**; el save v3 guarda esa preferencia.
 
 ![Vista del mundo natural: biomas, río, nieve y ruinas](docs/mundo-dia.png)
@@ -260,7 +262,7 @@ voxel-realms/
 
 ## Verificar la build
 
-El HUD, el menú y el inventario muestran **`BUILD 0.8.0-visual`**. Si no aparece,
+El HUD, el menú y el inventario muestran **`BUILD 0.9.0-pruebas`**. Si no aparece,
 estás ejecutando un binario antiguo o una copia distinta. Actualiza y reconstruye:
 
 ```bash

@@ -33,10 +33,13 @@ use world::{
 /// for testing building pieces. Set to `false` to recover the natural world.
 /// Bump this whenever the visual build changes so it is obvious whether the
 /// running binary is the freshly built one.
-const GAME_BUILD: &str = "0.8.0-visual";
+const GAME_BUILD: &str = "0.9.0-pruebas";
 
 // Finite bucket charges. The world sea stays as landscape water; the player
 // bucket is a finite tool and only refills by draining a local puddle.
+// Test mode: while the project is still in testing, buckets never run out.
+// Set to `false` to restore the finite charges (8 water, 4 lava) and refill.
+const BUCKETS_INFINITE: bool = true;
 const WATER_MAX_CHARGES: u8 = 8;
 const LAVA_MAX_CHARGES: u8 = 4;
 const WATER_POUR_VOLUME: f32 = 1.2;
@@ -1422,6 +1425,37 @@ impl FluidSim {
                 ),
             };
         let mut any = false;
+        // Water that leaves the simulated patch or falls into a hole in the world
+        // is lost: edge cells drain, and cells with no solid floor below them
+        // drain fast. Nothing is created, so the total volume only goes down.
+        let drain_edge = 0.9 * dt;
+        let drain_void = 6.0 * dt;
+        for i in 0..SIM_N * SIM_N {
+            if self.depth[i] <= 0.0 {
+                continue;
+            }
+            let x = i % SIM_N;
+            let z = i / SIM_N;
+            let edge = x == 0 || z == 0 || x + 1 == SIM_N || z + 1 == SIM_N;
+            self.ensure_floor(world, i);
+            let void = self.floor[i] < 1.5;
+            let loss = if void {
+                drain_void
+            } else if edge {
+                drain_edge
+            } else {
+                0.0
+            };
+            if loss > 0.0 {
+                self.depth[i] = (self.depth[i] * (1.0 - loss)).max(0.0);
+                self.active[i] = true;
+                any = true;
+                if self.depth[i] <= 0.004 {
+                    self.depth[i] = 0.0;
+                    self.active[i] = false;
+                }
+            }
+        }
         for _ in 0..iters {
             let mut changed = false;
             for i in 0..SIM_N * SIM_N {
@@ -1431,7 +1465,9 @@ impl FluidSim {
                 if self.depth[i] > 0.004 && self.floor[i].is_nan() {
                     self.ensure_floor(world, i);
                 }
-                if !self.active[i] || self.depth[i] <= min_depth {
+                // Thin films (below the old min_depth) must still spread: a hard
+                // threshold stopped the water as a visible square-cell "mosaic".
+                if !self.active[i] || self.depth[i] <= 0.004 {
                     continue;
                 }
                 let x = i % SIM_N;
@@ -1527,8 +1563,32 @@ impl FluidSim {
     fn rebuild_mesh(&mut self, texture: &Texture2D) {
         let n = SIM_N;
         let stride = n + 1;
-        let mut sum = vec![0.0f32; stride * stride];
-        let mut count = vec![0u32; stride * stride];
+        // Smoothed depth (3x3 box, dry outside the grid). The rendered shoreline
+        // follows this field instead of the 25 cm cell grid, which is what made
+        // square "tiles" at the edge of every pool.
+        let mut ds = vec![0.0f32; n * n];
+        for z in 0..n {
+            for x in 0..n {
+                let mut acc = 0.0f32;
+                for dz in -1i32..=1 {
+                    for dx in -1i32..=1 {
+                        let cx = x as i32 + dx;
+                        let cz = z as i32 + dz;
+                        if cx >= 0 && cz >= 0 && cx < n as i32 && cz < n as i32 {
+                            acc += self.depth[cz as usize * n + cx as usize];
+                        }
+                    }
+                }
+                ds[z * n + x] = acc / 9.0;
+            }
+        }
+        // Per-corner depth and height. A corner's height is the mean surface of
+        // the wet cells that touch it; corners with no wet neighbour fall back to
+        // a neighbouring cell's floor. Corners with no height at all emit nothing.
+        let mut csum = vec![0.0f32; stride * stride];
+        let mut ccount = vec![0u32; stride * stride];
+        let mut cdepth = vec![0.0f32; stride * stride];
+        let mut cfloor = vec![f32::NAN; stride * stride];
         let mut wet_cells = 0usize;
         let mut surface_sum = 0.0f32;
         let mut surface_min = f32::MAX;
@@ -1536,106 +1596,116 @@ impl FluidSim {
         for z in 0..n {
             for x in 0..n {
                 let i = z * n + x;
-                if self.depth[i] <= 0.004 {
-                    continue;
+                if self.depth[i] > 0.004 && !self.floor[i].is_nan() {
+                    let s = self.floor[i] + self.depth[i];
+                    wet_cells += 1;
+                    surface_sum += s;
+                    surface_min = surface_min.min(s);
+                    surface_max = surface_max.max(s);
                 }
-                let s = self.floor[i] + self.depth[i];
-                wet_cells += 1;
-                surface_sum += s;
-                surface_min = surface_min.min(s);
-                surface_max = surface_max.max(s);
                 for (dx, dz) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
                     let ci = (z + dz) * stride + (x + dx);
-                    sum[ci] += s;
-                    count[ci] += 1;
+                    if self.depth[i] > 0.004 && !self.floor[i].is_nan() {
+                        csum[ci] += self.floor[i] + self.depth[i];
+                        ccount[ci] += 1;
+                    }
+                    if cfloor[ci].is_nan() && !self.floor[i].is_nan() {
+                        cfloor[ci] = self.floor[i];
+                    }
                 }
             }
         }
-        // A settled pool is level. Using its average height removes the tiny
-        // 25 cm tile steps that made big water sheets look segmented. Only do
-        // it when the surface is nearly level so waterfalls/terraces keep their
-        // shape.
-        // Only collapse sub-decimetre tile noise. A wider flat level used to
-        // lift the whole puddle to an average height, so on any slope the water
-        // could end up under the terrain (invisible) or floating above it.
+        for z in 0..=n {
+            for x in 0..=n {
+                let mut acc = 0.0f32;
+                let mut cnt = 0u32;
+                for dz in [-1i32, 0] {
+                    for dx in [-1i32, 0] {
+                        let cx = x as i32 + dx;
+                        let cz = z as i32 + dz;
+                        if cx >= 0 && cz >= 0 && cx < n as i32 && cz < n as i32 {
+                            acc += ds[cz as usize * n + cx as usize];
+                            cnt += 1;
+                        }
+                    }
+                }
+                cdepth[z * stride + x] = if cnt > 0 { acc / cnt as f32 } else { 0.0 };
+            }
+        }
+        // A settled pool is level. Only collapse sub-decimetre noise; a wider
+        // level lifted sloped water under or above the terrain.
         let flat_level = if wet_cells > 0 && surface_max - surface_min < 0.08 {
             Some(surface_sum / wet_cells as f32)
         } else {
             None
         };
-        let corner = |x: usize, z: usize| -> f32 {
-            if let Some(level) = flat_level {
-                return level;
-            }
+        let corner_h = |x: usize, z: usize| -> Option<f32> {
             let ci = z * stride + x;
-            if count[ci] == 0 {
-                0.0
-            } else {
-                sum[ci] / count[ci] as f32
-            }
-        };
-        // Distance from each corner to the nearest dry cell, used to fade the
-        // water film out instead of ending in a hard 25 cm staircase.
-        let mut cedge = vec![3.0f32; stride * stride];
-        for z in 0..=n {
-            for x in 0..=n {
-                let mut md = 3.0f32;
-                for dz in -2i32..=1 {
-                    for dx in -2i32..=1 {
-                        let cx = x as i32 + dx;
-                        let cz = z as i32 + dz;
-                        if cx < 0
-                            || cz < 0
-                            || cx >= n as i32
-                            || cz >= n as i32
-                            || self.depth[cz as usize * n + cx as usize] <= 0.004
-                        {
-                            let ddx = (cx as f32 + 0.5) - x as f32;
-                            let ddz = (cz as f32 + 0.5) - z as f32;
-                            md = md.min((ddx * ddx + ddz * ddz).sqrt());
-                        }
-                    }
+            if let Some(level) = flat_level {
+                if ccount[ci] > 0 {
+                    return Some(level);
                 }
-                cedge[z * stride + x] = md;
             }
-        }
-        let (color, min_alpha, fade_scale) = match self.kind {
-            FluidKind::Water => ([150, 205, 215, 255], 0.22f32, 0.80f32),
-            FluidKind::Lava => ([255, 110, 25, 255], 0.55f32, 1.2f32),
+            if ccount[ci] > 0 {
+                return Some(csum[ci] / ccount[ci] as f32);
+            }
+            if !cfloor[ci].is_nan() {
+                return Some(cfloor[ci]);
+            }
+            None
         };
+        let (color, base_alpha, edge_lo, edge_hi) = match self.kind {
+            FluidKind::Water => ([150, 205, 215, 255], 0.92f32, 0.003f32, 0.07f32),
+            FluidKind::Lava => ([255, 110, 25, 255], 1.0f32, 0.003f32, 0.10f32),
+        };
+        let min_alpha = match self.kind {
+            FluidKind::Water => 0.0f32,
+            FluidKind::Lava => 0.55f32,
+        };
+        // Alpha from the smoothed depth: 0 on dry ground, rising smoothly to the
+        // full film. The shoreline is a gradient, not a cell-shaped edge.
         let calpha = |x: usize, z: usize| -> u8 {
-            let t = ((cedge[z * stride + x] - 0.35) / fade_scale).clamp(0.0, 1.0);
-            ((min_alpha + (1.0 - min_alpha) * t) * 255.0) as u8
+            let t = ((cdepth[z * stride + x] - edge_lo) / (edge_hi - edge_lo)).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            let a = base_alpha * (min_alpha + (1.0 - min_alpha) * t);
+            (a.clamp(0.0, 1.0) * 255.0) as u8
         };
         let mut vertices: Vec<Vertex> = Vec::new();
         let mut indices: Vec<u16> = Vec::new();
         for z in 0..n {
             for x in 0..n {
                 let i = z * n + x;
-                if self.depth[i] <= 0.004 {
+                if ds[i] <= 0.0005 && self.depth[i] <= 0.004 {
                     continue;
                 }
                 let x0 = self.ox + x as f32 * SIM_CELL;
                 let x1 = x0 + SIM_CELL;
                 let z0 = self.oz + z as f32 * SIM_CELL;
                 let z1 = z0 + SIM_CELL;
-                let s00 = corner(x, z);
-                let s10 = corner(x + 1, z);
-                let s01 = corner(x, z + 1);
-                let s11 = corner(x + 1, z + 1);
+                let (Some(h00), Some(h10), Some(h01), Some(h11)) = (
+                    corner_h(x, z),
+                    corner_h(x + 1, z),
+                    corner_h(x, z + 1),
+                    corner_h(x + 1, z + 1),
+                ) else {
+                    continue;
+                };
                 let a00 = calpha(x, z);
                 let a10 = calpha(x + 1, z);
                 let a01 = calpha(x, z + 1);
                 let a11 = calpha(x + 1, z + 1);
+                if a00.max(a10).max(a01).max(a11) == 0 {
+                    continue;
+                }
                 let start = vertices.len();
                 add_quad(
                     &mut vertices,
                     &mut indices,
                     [
-                        vec3(x0, s00, z0),
-                        vec3(x1, s10, z0),
-                        vec3(x1, s11, z1),
-                        vec3(x0, s01, z1),
+                        vec3(x0, h00, z0),
+                        vec3(x1, h10, z0),
+                        vec3(x1, h11, z1),
+                        vec3(x0, h01, z1),
                     ],
                     vec3(0.0, 1.0, 0.0),
                     color,
@@ -1646,7 +1716,7 @@ impl FluidSim {
                         vertices[start + k].color[3] = *a;
                     }
                 }
-                // A thin film does not need a dark side wall.
+                // Side walls only where the film is thick and a neighbour is dry.
                 if self.depth[i] <= 0.04 {
                     continue;
                 }
@@ -1661,9 +1731,6 @@ impl FluidSim {
                     if wet {
                         continue;
                     }
-                    // If the neighbour floor is lower, extend the wall down to
-                    // it so water reads as a curtain falling over the ledge
-                    // instead of a floating 30 cm skirt.
                     let mut bottom = self.floor[i] - 0.30;
                     if ok {
                         let nf = self.floor[nz * n + nx];
@@ -1673,28 +1740,28 @@ impl FluidSim {
                     }
                     let q = match (nx, nz) {
                         (_, _) if normal.x < 0.0 => [
-                            vec3(x0, s00, z0),
+                            vec3(x0, h00, z0),
                             vec3(x0, bottom, z0),
                             vec3(x0, bottom, z1),
-                            vec3(x0, s01, z1),
+                            vec3(x0, h01, z1),
                         ],
                         (_, _) if normal.x > 0.0 => [
-                            vec3(x1, s10, z0),
-                            vec3(x1, s11, z1),
+                            vec3(x1, h10, z0),
+                            vec3(x1, h11, z1),
                             vec3(x1, bottom, z1),
                             vec3(x1, bottom, z0),
                         ],
                         (_, _) if normal.z < 0.0 => [
-                            vec3(x0, s00, z0),
-                            vec3(x1, s10, z0),
+                            vec3(x0, h00, z0),
+                            vec3(x1, h10, z0),
                             vec3(x1, bottom, z0),
                             vec3(x0, bottom, z0),
                         ],
                         _ => [
-                            vec3(x0, s01, z1),
+                            vec3(x0, h01, z1),
                             vec3(x0, bottom, z1),
                             vec3(x1, bottom, z1),
-                            vec3(x1, s11, z1),
+                            vec3(x1, h11, z1),
                         ],
                     };
                     let side_alpha = if normal.x < 0.0 {
@@ -2434,7 +2501,7 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
     for (ti, tip) in tips.iter().enumerate() {
         // Many small clusters read as leaves; a few big spheres read as a
         // plastic blob. Keep the clusters smaller and more numerous.
-        let clusters = if ti == 0 { 10 } else { 6 };
+        let clusters = if ti == 0 { 14 } else { 9 };
         for _ in 0..clusters {
             let c = *tip
                 + vec3(
@@ -2447,11 +2514,11 @@ fn build_tree_mesh(tree: &world::TreeData, texture: &Texture2D) -> Mesh {
             let bottom = u8c(leaf * tint * 1.05);
             let top = u8c(leaf * tint * 1.40);
             let base_angle = rnd() * std::f32::consts::TAU;
-            // Three crossed alpha cards per cluster. The atlas leaves cut out
+            // Four crossed alpha cards per cluster. The atlas leaves cut out
             // the silhouette, so foliage looks leafy instead of like a solid
             // plastic ellipsoid.
-            for k in 0..3u32 {
-                let angle = base_angle + k as f32 * std::f32::consts::PI / 3.0;
+            for k in 0..4u32 {
+                let angle = base_angle + k as f32 * std::f32::consts::PI / 4.0;
                 let (s, cang) = angle.sin_cos();
                 let dir = vec3(cang, 0.0, s);
                 let side = dir * r;
@@ -3794,17 +3861,35 @@ impl Game {
         water_changed
     }
 
+    fn spend_charge(&mut self, kind: FluidKind) {
+        if BUCKETS_INFINITE {
+            return;
+        }
+        match kind {
+            FluidKind::Water => self.water_charges = self.water_charges.saturating_sub(1),
+            FluidKind::Lava => self.lava_charges = self.lava_charges.saturating_sub(1),
+        }
+    }
+
+    fn charge_label(charges: u8, max: u8) -> String {
+        if BUCKETS_INFINITE {
+            "inf".to_owned()
+        } else {
+            format!("{charges}/{max}")
+        }
+    }
+
     fn place_fluid(&mut self, hit: &world::RayHit, kind: FluidKind) {
         let (center, _, _) = self.fluid_surface(hit);
         let sea = self.world.params.sea_level;
         let wet = self.world.is_wet_column(center.x, center.z);
 
-        if kind == FluidKind::Water && self.water_charges == 0 {
+        if !BUCKETS_INFINITE && kind == FluidKind::Water && self.water_charges == 0 {
             self.notify("Cubeta de agua vacia: sumergete en un charco propio para recargarla");
             self.place_cooldown = 0.35;
             return;
         }
-        if kind == FluidKind::Lava && self.lava_charges == 0 {
+        if !BUCKETS_INFINITE && kind == FluidKind::Lava && self.lava_charges == 0 {
             self.notify("No queda lava en la cubeta");
             self.place_cooldown = 0.35;
             return;
@@ -3813,7 +3898,7 @@ impl Game {
         // Lava poured into the sea/river solidifies on contact instead of
         // creating a local sim below the water surface.
         if kind == FluidKind::Lava && wet && center.y <= sea + 0.08 {
-            self.lava_charges = self.lava_charges.saturating_sub(1);
+            self.spend_charge(FluidKind::Lava);
             let changed =
                 self.lava_solidify(vec3(center.x, sea - 0.05, center.z), 0.80, false);
             if changed {
@@ -3828,7 +3913,7 @@ impl Game {
         // It still spends a charge: the bucket is finite even when the target
         // is already wet.
         if kind == FluidKind::Water && wet && center.y <= sea + 0.08 {
-            self.water_charges = self.water_charges.saturating_sub(1);
+            self.spend_charge(FluidKind::Water);
             self.spawn_splash(
                 vec3(center.x, sea + 0.08, center.z),
                 18,
@@ -3854,14 +3939,7 @@ impl Game {
             self.fluid_sims
                 .push(FluidSim::new(center, &self.texture, kind));
         }
-        match kind {
-            FluidKind::Water => {
-                self.water_charges = self.water_charges.saturating_sub(1);
-            }
-            FluidKind::Lava => {
-                self.lava_charges = self.lava_charges.saturating_sub(1);
-            }
-        }
+        self.spend_charge(kind);
         if kind == FluidKind::Water {
             // Visual falling stream from the bucket down to the target.
             let top = self.player.eye().y + 0.10;
@@ -3915,7 +3993,7 @@ impl Game {
     }
 
     fn update_bucket_refill(&mut self, dt: f32) {
-        if self.water_charges >= WATER_MAX_CHARGES {
+        if BUCKETS_INFINITE || self.water_charges >= WATER_MAX_CHARGES {
             self.bucket_refill_timer = 0.0;
             return;
         }
@@ -5038,6 +5116,9 @@ impl Game {
             KeyCode::Key8,
             KeyCode::Key9,
             KeyCode::Key0,
+            KeyCode::Minus,
+            KeyCode::Equal,
+            KeyCode::LeftBracket,
         ];
         for (i, key) in keys.iter().enumerate() {
             if is_key_pressed(*key) {
@@ -6030,9 +6111,10 @@ impl Game {
         );
 
         // Hotbar.
-        let slot = 52.0;
-        let gap = 6.0;
-        let total = 10.0 * slot + 9.0 * gap;
+        let slot = 46.0;
+        let gap = 5.0;
+        let total = inventory.slots.len() as f32 * slot
+            + (inventory.slots.len() as f32 - 1.0) * gap;
         let x0 = (sw - total) * 0.5;
         let y0 = sh - 78.0;
         draw_rectangle(
@@ -6153,12 +6235,12 @@ impl Game {
                 self.piece_rotation * 90
             ),
             BuildTool::Water => format!(
-                "Modo Cubeta de agua {}/{}   |   clic derecho   |   recarga en tus charcos",
-                self.water_charges, WATER_MAX_CHARGES
+                "Modo Cubeta de agua {}   |   clic derecho   |   recarga en tus charcos",
+                Self::charge_label(self.water_charges, WATER_MAX_CHARGES)
             ),
             BuildTool::Lava => format!(
-                "Modo Cubeta de lava {}/{}   |   clic derecho   |   lava finita",
-                self.lava_charges, LAVA_MAX_CHARGES
+                "Modo Cubeta de lava {}   |   clic derecho   |   lava finita",
+                Self::charge_label(self.lava_charges, LAVA_MAX_CHARGES)
             ),
             BuildTool::Tree => {
                 "Modo Arbol   |   clic derecho para plantar   |   G rueda".to_owned()
@@ -6253,7 +6335,7 @@ impl Game {
             Color::new(0.96, 0.90, 0.76, 1.0),
         );
         ui::text_at(
-            "10 espacios de materia. Elige la herramienta abajo.",
+            "13 materias en la barra. Elige la herramienta abajo.",
             px + 41.0,
             py + 78.0,
             15.0,
@@ -6275,10 +6357,10 @@ impl Game {
             Color::new(0.72, 0.78, 0.74, 0.92),
         );
 
-        let slot_w = 136.0f32;
-        let slot_h = 122.0f32;
-        let gap = 16.0f32;
-        let cols = 5usize;
+        let slot_w = 100.0f32;
+        let slot_h = 112.0f32;
+        let gap = 12.0f32;
+        let cols = 7usize;
         let grid_w = cols as f32 * slot_w + (cols - 1) as f32 * gap;
         let x0 = px + (panel_w - grid_w) * 0.5;
         let y0 = py + 100.0;
@@ -6294,6 +6376,9 @@ impl Game {
             KeyCode::Key8,
             KeyCode::Key9,
             KeyCode::Key0,
+            KeyCode::Minus,
+            KeyCode::Equal,
+            KeyCode::LeftBracket,
         ];
         for (i, key) in keys.iter().enumerate() {
             if is_key_pressed(*key) {
@@ -6496,7 +6581,7 @@ impl Game {
             };
             if let Some((charges, max)) = bucket {
                 ui::right_text(
-                    &format!("{charges}/{max}"),
+                    &Self::charge_label(charges, max),
                     rect.x + rect.w - 8.0,
                     ty + 12.0,
                     11.0,
@@ -6673,14 +6758,14 @@ impl Game {
         }
 
         ui::text_at(
-            "Las materias son infinitas por ahora; las cubetas son finitas y el agua solo se recupera de tus charcos.",
+            "Materias infinitas en pruebas; las cubetas tambien (BUCKETS_INFINITE).",
             px + 40.0,
             py + panel_h - 36.0,
             13.0,
             Color::new(0.64, 0.70, 0.66, 0.92),
         );
         ui::text_at(
-            "E / ESC vuelve   -   1..9 y 0 eligen materia   -   G abre la rueda en el juego",
+            "E / ESC vuelve   -   1..9, 0, - = [ eligen materia   -   G abre la rueda en el juego",
             px + 40.0,
             py + panel_h - 16.0,
             14.0,

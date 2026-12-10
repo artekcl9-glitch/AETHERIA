@@ -212,6 +212,35 @@ fn tile(id: u32, u: f32, v: f32, px: u32, py: u32) -> (f32, f32, f32) {
             let d = 0.55 + clump * 0.30 + fine * 0.20;
             (d * 0.72, d * 1.04, d * 0.50)
         }
+        14 => {
+            // Brick: staggered courses with mortar joints and per-brick tone.
+            let row = v * 4.0;
+            let r = row.floor();
+            let off = if (r as i32) % 2 == 0 { 0.0 } else { 0.5 };
+            let col = (u * 2.0 + off).fract();
+            let fx = (row.fract()).min(1.0 - row.fract());
+            let fy = col.min(1.0 - col);
+            let mortar = 1.0 - sstep(0.0, 0.05, fx.min(fy));
+            let tone = hash2((r as i32).rem_euclid(8), (col * 8.0) as i32, 150);
+            let n = fbm(u, v, 8, 151, 3);
+            let d = (0.52 + tone * 0.20 + n * 0.12) * (1.0 - mortar * 0.62);
+            (d * 1.10, d * 0.62, d * 0.50)
+        }
+        15 => {
+            // Ice: pale blue with cracks and faint sparkle.
+            let n = fbm(u, v, 6, 161, 3);
+            let crack = 1.0 - sstep(0.0, 0.02, (fbm(u, v, 4, 163, 3) - 0.5).abs());
+            let d = 0.74 + n * 0.16 - crack * 0.12;
+            (d * 0.82, d * 0.94, d * 1.08)
+        }
+        16 => {
+            // Gravel: many small grey-brown stones on a darker base.
+            let stone = pnoise2(u * 14.0, v * 14.0, 14, 14, 171);
+            let pebble = hash2(px as i32 / 6, py as i32 / 6, 173);
+            let n = fbm(u, v, 10, 175, 3);
+            let d = 0.36 + n * 0.14 + pebble * 0.22 - (1.0 - stone) * 0.05;
+            (d * 1.02, d * 0.99, d * 0.94)
+        }
         _ => {
             let n = fbm(u, v, 6, 7, 3);
             let d = 0.55 + n * 0.25;
@@ -345,7 +374,7 @@ pub struct AtlasTextures {
 
 pub fn build_material_atlas() -> AtlasTextures {
     let mut image = Image::gen_image_color(ATLAS as u16, ATLAS as u16, Color::new(0.5, 0.5, 0.5, 1.0));
-    for id in 1..=13u32 {
+    for id in 1..=16u32 {
         let slot = id - 1;
         let ox = (slot % COLS) * TILE;
         let oy = (slot / COLS) * TILE;

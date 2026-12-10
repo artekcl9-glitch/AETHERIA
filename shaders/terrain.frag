@@ -102,26 +102,31 @@ float unpack_depth(vec4 rgba) {
     return dot(rgba, vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
 }
 
-float shadow_factor(vec3 world) {
+float shadow_factor(vec3 world, vec3 n, vec3 l) {
+    // Normal offset: push the lookup point off the surface along its normal
+    // (more on grazing angles). It removes shadow acne without a large bias,
+    // so contact edges stay attached to the object casting them.
+    float grazing = 1.0 - clamp(dot(n, l), 0.0, 1.0);
+    world += n * (0.02 + 0.07 * grazing);
     vec4 lp = u_light_vp * vec4(world, 1.0);
     vec3 proj = lp.xyz / lp.w * 0.5 + 0.5;
     if (proj.x < 0.002 || proj.x > 0.998 || proj.y < 0.002
         || proj.y > 0.998 || proj.z > 1.0 || proj.z < 0.0) {
         return 1.0;
     }
-    // 3×3 PCF plus a depth bias kills acne and gives a soft edge.
-    float bias = 0.0018;
-    vec2 texel = vec2(1.0 / 2048.0);
+    // 4×4 PCF (16 taps) over a slightly widened kernel: softer penumbrae
+    // than the old 3×3, with a small constant bias for what is left.
+    float bias = 0.0012;
+    vec2 texel = vec2(1.0 / 2048.0) * 1.35;
     float s = 0.0;
-    for (int y = -1; y <= 1; y++) {
-        for (int x = -1; x <= 1; x++) {
-            s += unpack_depth(
-                texture2D(u_shadow, proj.xy + vec2(float(x), float(y)) * texel)
-            );
+    for (int y = 0; y < 4; y++) {
+        for (int x = 0; x < 4; x++) {
+            vec2 o = vec2(float(x), float(y)) - 1.5;
+            float d = unpack_depth(texture2D(u_shadow, proj.xy + o * texel));
+            s += (proj.z - bias > d) ? 0.0 : 1.0;
         }
     }
-    s /= 9.0;
-    return (proj.z - bias > s) ? 0.0 : 1.0;
+    return s / 16.0;
 }
 
 void main() {
@@ -162,7 +167,7 @@ void main() {
         albedo *= 1.0 + grain * 0.16 + fine * 0.07 + micro * 0.03;
 
         // Real per-material texture detail from the generated atlas.
-        if (mat > 0.5 && mat < 11.5) {
+        if (mat > 0.5 && mat < 16.5) {
             float fade = 1.0 - smoothstep(22.0, 95.0, v_dist);
             vec3 d1 = detail_contrast(tri_detail(v_world, N, mat, 2.05));
             vec3 d2 = detail_contrast(tri_detail(v_world, N, mat, 6.10));
@@ -184,7 +189,7 @@ void main() {
         // Normal detail derived from the colour atlas height (finite
         // differences on the dominant projection). It fades with distance so
         // far terrain stays calm.
-        if (mat > 0.5 && mat < 11.5) {
+        if (mat > 0.5 && mat < 16.5) {
             float nfade = 1.0 - smoothstep(14.0, 70.0, v_dist);
             vec3 w = abs(N);
             vec2 uv;
@@ -266,7 +271,7 @@ void main() {
 
     float shade = 1.0;
     if (u_shadow_strength > 0.001) {
-        shade = mix(1.0, shadow_factor(v_world), u_shadow_strength);
+        shade = mix(1.0, shadow_factor(v_world, N, L), u_shadow_strength);
     }
     vec3 direct = u_sun_color * ndl * (0.85 + 0.15 * wrap) * mix(0.62, 1.0, ao) * shade;
 
@@ -278,9 +283,13 @@ void main() {
     } else if (mat > 8.5 && mat < 9.5) {
         spec_power = 180.0;
         spec_amount = 0.35;
-    } else if (mat > 9.5) {
+    } else if (mat > 9.5 && mat < 10.5) {
         spec_power = 220.0;
         spec_amount = 0.55;
+    } else if (mat > 14.5 && mat < 15.5) {
+        // Ice: a glossy, cold highlight.
+        spec_power = 90.0;
+        spec_amount = 0.22;
     } else if (mat > 6.5 && mat < 7.5) {
         spec_power = 24.0;
         spec_amount = 0.018;

@@ -5,7 +5,7 @@
 
 use macroquad::prelude::*;
 
-pub const INV_SLOTS: usize = 10;
+pub const INV_SLOTS: usize = 13;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Substance {
@@ -20,6 +20,11 @@ pub enum Substance {
     Leaves = 8,
     Crystal = 9,
     Obsidian = 10,
+    // Ids 11..13 are reserved: 11 is the built-plank material and 12/13 are the
+    // grass/leaf cutout cards. The new carried materials start at 14.
+    Brick = 14,
+    Ice = 15,
+    Gravel = 16,
 }
 
 impl Substance {
@@ -35,6 +40,9 @@ impl Substance {
         Substance::Leaves,
         Substance::Crystal,
         Substance::Obsidian,
+        Substance::Brick,
+        Substance::Ice,
+        Substance::Gravel,
     ];
 
     pub fn id(self) -> u8 {
@@ -53,6 +61,9 @@ impl Substance {
             8 => Substance::Leaves,
             9 => Substance::Crystal,
             10 => Substance::Obsidian,
+            14 => Substance::Brick,
+            15 => Substance::Ice,
+            16 => Substance::Gravel,
             _ => Substance::Air,
         }
     }
@@ -74,6 +85,9 @@ impl Substance {
             Substance::Leaves => "Hojas",
             Substance::Crystal => "Cristal",
             Substance::Obsidian => "Obsidiana",
+            Substance::Brick => "Ladrillo",
+            Substance::Ice => "Hielo",
+            Substance::Gravel => "Grava",
         }
     }
 
@@ -91,6 +105,9 @@ impl Substance {
             Substance::Leaves => vec3(0.14, 0.32, 0.11),
             Substance::Crystal => vec3(0.22, 0.62, 0.72),
             Substance::Obsidian => vec3(0.07, 0.06, 0.10),
+            Substance::Brick => vec3(0.58, 0.27, 0.19),
+            Substance::Ice => vec3(0.62, 0.84, 0.95),
+            Substance::Gravel => vec3(0.44, 0.43, 0.40),
         }
     }
 
@@ -136,6 +153,7 @@ impl Inventory {
             slot.count = match substance {
                 Substance::Crystal => 16,
                 Substance::Obsidian => 24,
+                Substance::Ice => 32,
                 _ => 48,
             };
         }
@@ -211,7 +229,10 @@ impl Inventory {
             6 => "7",
             7 => "8",
             8 => "9",
-            _ => "0",
+            9 => "0",
+            10 => "-",
+            11 => "=",
+            _ => "[",
         }
     }
 }

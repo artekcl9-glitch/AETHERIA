@@ -14,7 +14,7 @@ razonable.
   `shaders/grass.vert`, `shadow.vert/.frag`, `shadow_pass.vert/.frag`,
   `vignette.vert/.frag`, `post.vert`, `bloom_bright.frag`,
   `bloom_blur.frag`, `composite.frag`.
-- Última build visible en pantalla: **BUILD 0.8.0-visual**.
+- Última build visible en pantalla: **BUILD 0.9.0-pruebas**.
 - `cargo test --release`: 16 pruebas. Compila sin warnings.
 
 ## Lo que ya funciona

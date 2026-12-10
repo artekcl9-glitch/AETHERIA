@@ -7,6 +7,7 @@ uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
 uniform vec2 u_texel;
 uniform float u_bloom_strength;
+uniform float u_aa;
 
 float luma(vec3 c) {
     return dot(c, vec3(0.299, 0.587, 0.114));
@@ -35,9 +36,12 @@ vec3 fxaa(vec2 uv) {
 void main() {
     // Render-target textures are stored bottom-up relative to the screen.
     vec2 uv = vec2(v_uv.x, 1.0 - v_uv.y);
-    vec3 c = fxaa(uv);
-    vec3 bloom = texture2D(u_bloom, uv).rgb;
-    c += bloom * u_bloom_strength;
+    // FXAA only runs when post-processing is enabled; otherwise a single
+    // sample keeps the low-end path cheap.
+    vec3 c = u_aa > 0.5 ? fxaa(uv) : texture2D(u_scene, uv).rgb;
+    if (u_bloom_strength > 0.001) {
+        c += texture2D(u_bloom, uv).rgb * u_bloom_strength;
+    }
 
     // Gentle grading: a touch more saturation and contrast.
     c = mix(vec3(luma(c)), c, 1.035);

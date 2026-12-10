@@ -66,8 +66,14 @@ void main() {
     vec3 reflection = u_sky_color * 0.50 + u_sun_color * 0.16;
     vec3 color = mix(mix(deep, shallow, 0.40), reflection, fres);
 
-    // Screen-space refraction from the opaque copy of the scene.
-    vec2 ruv = clamp(v_screen + N.xz * 0.010, vec2(0.002), vec2(0.998));
+    // Screen-space refraction from the opaque copy of the scene. Render-target
+    // textures are stored bottom-up, so flip the vertical axis like the final
+    // composite pass does; otherwise the water reflects a mirrored scene.
+    vec2 ruv = clamp(
+        vec2(v_screen.x, 1.0 - v_screen.y) + N.xz * 0.010,
+        vec2(0.002),
+        vec2(0.998)
+    );
     vec3 refr = texture2D(u_refract, ruv).rgb;
     color = mix(color, refr * vec3(0.55, 0.78, 0.92), 0.14);
 

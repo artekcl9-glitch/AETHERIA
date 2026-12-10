@@ -596,6 +596,7 @@ fn load_materials() -> Materials {
             uniforms: vec![
                 UniformDesc::new("u_texel", UniformType::Float2),
                 UniformDesc::new("u_bloom_strength", UniformType::Float1),
+                UniformDesc::new("u_aa", UniformType::Float1),
             ],
             textures: vec!["u_scene".to_string(), "u_bloom".to_string()],
         },
@@ -5538,7 +5539,10 @@ impl Game {
             400.0,
         ) * Mat4::look_at_rh(light_pos, shadow_center, light_up);
 
-        if shadow_strength > 0.01 {
+        // Render the shadow map every other frame and reuse it in between:
+        // the sun and camera move slowly, so a one-frame-old shadow map is
+        // imperceptible and this roughly halves the shadow-map cost.
+        if shadow_strength > 0.01 && self.frame % 2 == 1 {
             let shadow_cam = Camera3D {
                 position: light_pos,
                 target: shadow_center,
@@ -5731,20 +5735,23 @@ impl Game {
 
         // ---- Water ----------------------------------------------------
         // Copy the opaque scene first. Water samples this copy for refraction;
-        // it never samples the target it is currently writing to.
-        {
+        // it never samples the target it is currently writing to. Skip the
+        // full-screen copy when no water is visible this frame.
+        let has_water = std::env::var("AETHERIA_NOWATER").is_err()
+            && (!self.water_mesh.vertices.is_empty()
+                || self
+                    .fluid_sims
+                    .iter()
+                    .any(|s| s.kind == FluidKind::Water && !s.mesh.vertices.is_empty()));
+        if has_water {
             let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, sw, sh));
             cam.render_target = Some(materials.refract_target.clone());
             set_camera(&cam);
-            clear_background(BLACK);
             gl_use_material(&materials.copy);
-            materials
-                .copy
-                .set_texture("u_src", materials.scene_target.texture.clone());
             draw_mesh(&screen_quad(sw, sh));
             set_camera(&camera);
         }
-        if std::env::var("AETHERIA_NOWATER").is_err() {
+        if has_water {
             gl_use_material(&materials.water);
             materials.water.set_uniform("u_camera_pos", eye);
             materials.water.set_uniform("u_sun_dir", sky.light_dir);
@@ -5860,42 +5867,12 @@ impl Game {
 
         // Cinematic vignette. Cheap 2D overlay, no scene texture needed.
         if settings.vignette {
-        let quad = Mesh {
-            vertices: vec![
-                Vertex {
-                    position: vec3(0.0, 0.0, 0.0),
-                    uv: vec2(0.0, 0.0),
-                    color: [255, 255, 255, 255],
-                    normal: vec4(0.0, 0.0, 1.0, 0.0),
-                },
-                Vertex {
-                    position: vec3(sw, 0.0, 0.0),
-                    uv: vec2(1.0, 0.0),
-                    color: [255, 255, 255, 255],
-                    normal: vec4(0.0, 0.0, 1.0, 0.0),
-                },
-                Vertex {
-                    position: vec3(sw, sh, 0.0),
-                    uv: vec2(1.0, 1.0),
-                    color: [255, 255, 255, 255],
-                    normal: vec4(0.0, 0.0, 1.0, 0.0),
-                },
-                Vertex {
-                    position: vec3(0.0, sh, 0.0),
-                    uv: vec2(0.0, 1.0),
-                    color: [255, 255, 255, 255],
-                    normal: vec4(0.0, 0.0, 1.0, 0.0),
-                },
-            ],
-            indices: vec![0, 1, 2, 0, 2, 3],
-            texture: None,
-        };
-        gl_use_material(&materials.vignette);
-        materials
-            .vignette
-            .set_uniform("u_strength", if sky.underwater { 0.78f32 } else { 0.52f32 });
-        draw_mesh(&quad);
-        gl_use_default_material();
+            gl_use_material(&materials.vignette);
+            materials
+                .vignette
+                .set_uniform("u_strength", if sky.underwater { 0.78f32 } else { 0.52f32 });
+            draw_mesh(&screen_quad(sw, sh));
+            gl_use_default_material();
         }
     }
 
@@ -5913,7 +5890,6 @@ impl Game {
             let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, bw, bh));
             cam.render_target = Some(materials.bloom_a.clone());
             set_camera(&cam);
-            clear_background(BLACK);
             gl_use_material(&materials.bloom_bright);
             materials.bloom_bright.set_uniform("u_threshold", 0.88f32);
             draw_mesh(&screen_quad(bw, bh));
@@ -5922,7 +5898,6 @@ impl Game {
             let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, bw, bh));
             cam.render_target = Some(materials.bloom_b.clone());
             set_camera(&cam);
-            clear_background(BLACK);
             gl_use_material(&materials.bloom_blur);
             materials
                 .bloom_blur
@@ -5936,7 +5911,6 @@ impl Game {
             let mut cam = Camera2D::from_display_rect(Rect::new(0.0, 0.0, bw, bh));
             cam.render_target = Some(materials.bloom_a.clone());
             set_camera(&cam);
-            clear_background(BLACK);
             gl_use_material(&materials.bloom_blur);
             materials
                 .bloom_blur
@@ -5951,17 +5925,14 @@ impl Game {
         gl_use_material(&materials.composite);
         materials
             .composite
-            .set_texture("u_scene", materials.scene_target.texture.clone());
-        materials
-            .composite
-            .set_texture("u_bloom", materials.bloom_a.texture.clone());
-        materials
-            .composite
             .set_uniform("u_texel", vec2(1.0 / sw.max(1.0), 1.0 / sh.max(1.0)));
         materials.composite.set_uniform(
             "u_bloom_strength",
             if no_bloom { 0.0f32 } else { 0.20f32 },
         );
+        materials
+            .composite
+            .set_uniform("u_aa", if no_bloom { 0.0f32 } else { 1.0f32 });
         draw_mesh(&screen_quad(sw, sh));
         gl_use_default_material();
     }

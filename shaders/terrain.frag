@@ -67,11 +67,13 @@ vec2 tile_uv(float id, vec2 uv) {
 }
 
 vec3 sample_atlas(vec2 uv, float mip) {
-    return mix(
-        texture2D(Texture, uv).rgb,
-        texture2D(Texture, uv + vec2(0.5, 0.0)).rgb,
-        mip
-    );
+    vec3 c = texture2D(Texture, uv).rgb;
+    // Skip the second (mip) fetch for nearby fragments where the blend weight
+    // is already zero.
+    if (mip > 0.001) {
+        c = mix(c, texture2D(Texture, uv + vec2(0.5, 0.0)).rgb, mip);
+    }
+    return c;
 }
 
 vec3 tri_detail(vec3 p, vec3 N, float id, float scale) {
@@ -202,11 +204,14 @@ void main() {
                 bitangent = vec3(0.0, 1.0, 0.0);
             }
             vec2 e = vec2(1.0 / 1024.0, 1.0 / 512.0);
-            vec2 muv = uv + vec2(0.5, 0.0); float h0 = atlas_luma(muv);
-            float hx = atlas_luma(muv + vec2(e.x, 0.0));
-            float hy = atlas_luma(muv + vec2(0.0, e.y));
-            vec2 grad = vec2(hx - h0, hy - h0) * 3.0;
-            N = normalize(N - tangent * grad.x * nfade - bitangent * grad.y * nfade);
+            vec2 muv = uv + vec2(0.5, 0.0);
+            if (nfade > 0.001) {
+                float h0 = atlas_luma(muv);
+                float hx = atlas_luma(muv + vec2(e.x, 0.0));
+                float hy = atlas_luma(muv + vec2(0.0, e.y));
+                vec2 grad = vec2(hx - h0, hy - h0) * 3.0;
+                N = normalize(N - tangent * grad.x * nfade - bitangent * grad.y * nfade);
+            }
         }
 
         if (mat > 5.5 && mat < 6.5) {
